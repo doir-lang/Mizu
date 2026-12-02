@@ -6,3 +6,4 @@
 module mizu.instructions;
 
 public import mizu.instructions.core;
+public import mizu.instructions.dbg;

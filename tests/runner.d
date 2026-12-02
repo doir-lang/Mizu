@@ -8,6 +8,7 @@ module runner;
 private alias modules = imported!"std.meta".AliasSeq!(
 	"mizu.opcode",
 	"mizu.instructions.core",
+	"mizu.instructions.dbg",
 	"vm_tests",
 );
 
