@@ -114,6 +114,32 @@ static if (fp.testing.catchesAborts)
 }
 
 @system unittest {
+	// f32 predicates: 0.0/0.0 is nan, 1.0/0.0 is infinity, -1.0 is negative.
+	static immutable mizu.Opcode[11] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediateF32(0.0f),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediateF32(1.0f),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediateF32(-1.0f),
+		mizu.Opcode(&mizu.divideF32, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.divideF32, mizu.Registers.t(4), mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfNanF32, mizu.Registers.t(5), mizu.Registers.t(3)),
+		mizu.Opcode(&mizu.setIfInfiniteF32, mizu.Registers.t(6), mizu.Registers.t(4)),
+		mizu.Opcode(&mizu.setIfNegativeF32, mizu.Registers.t(7), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.setIfPositiveF32, mizu.Registers.t(8), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.squareRootF32, mizu.Registers.t(9), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(5)] == 1, "setIfNanF32 sees 0/0 as nan");
+	assert(environment.memory[mizu.Registers.t(6)] == 1, "setIfInfiniteF32 sees 1/0 as infinite");
+	assert(environment.memory[mizu.Registers.t(7)] == 1, "setIfNegativeF32 sees -1 as negative");
+	assert(environment.memory[mizu.Registers.t(8)] == 1, "setIfPositiveF32 sees 1 as positive");
+	assert(*cast(float*)&environment.memory[mizu.Registers.t(9)] == 1.0f, "the square root of one is one");
+}
+
+@system unittest {
 	// label / findLabel / jumpTo: a function call and return.
 	static immutable mizu.Opcode[9] program = [
 		mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("dbl")),
@@ -436,6 +462,66 @@ private immutable mizu.Opcode[4] fibProgramTail = [
 
 	assert(environment.memory[mizu.Registers.t(1)] > 0, "debugPrint wrote some characters");
 	assert(environment.memory[mizu.Registers.t(2)] > 0, "debugPrintBinary wrote some characters");
+}
+
+@system unittest {
+	// The `f32` arithmetic, conversions and comparisons.
+	static immutable mizu.Opcode[22] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediateF32(7.5f),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediateF32(2.5f),
+
+		mizu.Opcode(&mizu.addF32, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),      // 10.0
+		mizu.Opcode(&mizu.subtractF32, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(1)), // 5.0
+		mizu.Opcode(&mizu.multiplyF32, mizu.Registers.t(4), mizu.Registers.t(0), mizu.Registers.t(1)), // 18.75
+		mizu.Opcode(&mizu.maxF32, mizu.Registers.t(5), mizu.Registers.t(1), mizu.Registers.t(0)),      // 7.5
+		mizu.Opcode(&mizu.minF32, mizu.Registers.t(6), mizu.Registers.t(1), mizu.Registers.t(0)),      // 2.5
+
+		mizu.Opcode(&mizu.setIfEqualF32, mizu.Registers.t(7), mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfNotEqualF32, mizu.Registers.t(8), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfLessF32, mizu.Registers.t(9), mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfGreaterEqualF32, mizu.Registers.t(10), mizu.Registers.t(0), mizu.Registers.t(1)),
+		// ... and the same comparisons the other way, so both answers are seen.
+		mizu.Opcode(&mizu.setIfEqualF32, mizu.Registers.t(11), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfNotEqualF32, mizu.Registers.t(12), mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfLessF32, mizu.Registers.t(13), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfGreaterEqualF32, mizu.Registers.t(14), mizu.Registers.t(1), mizu.Registers.t(0)),
+
+		// Integer <-> f32, unsigned and signed.
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(15)).setImmediate(9),
+		mizu.Opcode(&mizu.convertToF32, mizu.Registers.t(16), mizu.Registers.t(15)),               // 9.0f
+		mizu.Opcode(&mizu.convertFromF32, mizu.Registers.t(17), mizu.Registers.t(0)),              // 7
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(18)).setImmediateF32(-3.75f),
+		mizu.Opcode(&mizu.convertSignedFromF32, mizu.Registers.t(19), mizu.Registers.t(18)),       // -3
+		mizu.Opcode(&mizu.convertSignedToF32, mizu.Registers.t(18), mizu.Registers.t(19)),         // -3.0f
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	static float f32(ref mizu.RegistersAndStack state, mizu.Register register) @trusted {
+		return *cast(float*)&state.memory[register];
+	}
+
+	assert(f32(environment, mizu.Registers.t(2)) == 10.0f, "addF32 of 7.5 and 2.5");
+	assert(f32(environment, mizu.Registers.t(3)) == 5.0f, "subtractF32 of 7.5 and 2.5");
+	assert(f32(environment, mizu.Registers.t(4)) == 18.75f, "multiplyF32 of 7.5 and 2.5");
+	assert(f32(environment, mizu.Registers.t(5)) == 7.5f, "maxF32 of 2.5 and 7.5");
+	assert(f32(environment, mizu.Registers.t(6)) == 2.5f, "minF32 of 2.5 and 7.5");
+
+	assert(environment.memory[mizu.Registers.t(7)] == 1, "setIfEqualF32 on equal values");
+	assert(environment.memory[mizu.Registers.t(8)] == 1, "setIfNotEqualF32 on different values");
+	assert(environment.memory[mizu.Registers.t(9)] == 1, "setIfLessF32 on a smaller value");
+	assert(environment.memory[mizu.Registers.t(10)] == 1, "setIfGreaterEqualF32 on a larger value");
+	assert(environment.memory[mizu.Registers.t(11)] == 0, "setIfEqualF32 on different values");
+	assert(environment.memory[mizu.Registers.t(12)] == 0, "setIfNotEqualF32 on equal values");
+	assert(environment.memory[mizu.Registers.t(13)] == 0, "setIfLessF32 on a larger value");
+	assert(environment.memory[mizu.Registers.t(14)] == 0, "setIfGreaterEqualF32 on a smaller value");
+
+	assert(f32(environment, mizu.Registers.t(16)) == 9.0f, "convertToF32 of 9");
+	assert(environment.memory[mizu.Registers.t(17)] == 7, "convertFromF32 truncates 7.5");
+	assert(*cast(long*)&environment.memory[mizu.Registers.t(19)] == -3, "convertSignedFromF32 truncates -3.75 toward zero");
+	assert(f32(environment, mizu.Registers.t(18)) == -3.0f, "convertSignedToF32 of -3");
 }
 
 static if (fp.testing.catchesAborts && mizu.noHardwareThreads)

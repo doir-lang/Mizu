@@ -7,3 +7,4 @@ module mizu.instructions;
 
 public import mizu.instructions.core;
 public import mizu.instructions.dbg;
+public import mizu.instructions.f32;
