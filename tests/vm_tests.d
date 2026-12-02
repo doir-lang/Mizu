@@ -489,6 +489,67 @@ private immutable ulong[10] unsorted = [179, 1630, 754, 259, 858, 970, 310, 1612
 	assert(printEnvironment.memory[mizu.Registers.t(1)] == 0, "printString reports success");
 }
 
+@system unittest {
+	// Fork a thread, hand a value back through a channel, and join it.
+	static immutable mizu.Opcode[12] program = [
+		mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("work")),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(1), // channel capacity
+		mizu.Opcode(&mizu.channelCreate, 220, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.forkTo, 221, 200),
+		mizu.Opcode(&mizu.channelReceive, 222, 220),
+		mizu.Opcode(&mizu.joinThread, 0, 221, 0),
+		mizu.Opcode(&mizu.channelClose, 0, 220, 0),
+		mizu.Opcode(&mizu.halt),
+
+		// work: send 42 down the channel and stop.
+		mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("work")),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(42),
+		mizu.Opcode(&mizu.channelSend, 0, 220, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[222] == 42, "the forked thread's value arrived over the channel");
+	assert(environment.memory[221] == 0, "joinThread cleared the handle");
+	assert(environment.memory[220] == 0, "channelClose cleared the channel");
+}
+
+@system unittest {
+	// Mutexes: a write lock excludes, and after unlocking a read lock is free.
+	static immutable mizu.Opcode[7] program = [
+		mizu.Opcode(&mizu.mutexCreate, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexTryWriteLock, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexWriteUnlock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexTryReadLock, mizu.Registers.t(2), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexReadUnlock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexFree, 0, mizu.Registers.t(0), 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(1)] == 1, "mutexTryWriteLock took the free lock");
+	assert(environment.memory[mizu.Registers.t(2)] == 1, "mutexTryReadLock took the lock once it was unlocked");
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "mutexFree cleared the handle");
+}
+
+@system unittest {
+	// sleepMicroseconds returns, and really does wait.
+	static immutable mizu.Opcode[3] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(2000),
+		mizu.Opcode(&mizu.sleepMicroseconds, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	immutable before = bc.thread.monotonicNanoseconds();
+	run(program[], environment);
+	assert(bc.thread.monotonicNanoseconds() - before >= 2000 * 1_000, "sleepMicroseconds waited at least 2000 microseconds");
+}
+
 static if (callsForeign)
 @system unittest {
 	// `mizuTestLength("Hello 世界")` through libffi, found through library handle zero, the host executable.
@@ -987,6 +1048,62 @@ static if (callsForeign)
 }
 
 @system unittest {
+	// The two relative `fork` instructions, each starting a worker that reports back down a shared channel.
+	static immutable mizu.Opcode[17] program = [
+		/*  0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(2),
+		/*  1 */ mizu.Opcode(&mizu.channelCreate, 220, mizu.Registers.t(0)),
+		/*  2 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(8),
+		/*  3 */ mizu.Opcode(&mizu.forkRelative, 221, mizu.Registers.t(1)),                 // -> 11
+		/*  4 */ mizu.Opcode(&mizu.forkRelativeImmediate, 222).setImmediateSigned(10), // -> 14
+		/*  5 */ mizu.Opcode(&mizu.channelReceive, 223, 220),
+		/*  6 */ mizu.Opcode(&mizu.channelReceive, 224, 220),
+		/*  7 */ mizu.Opcode(&mizu.joinThread, 0, 221, 0),
+		/*  8 */ mizu.Opcode(&mizu.joinThread, 0, 222, 0),
+		/*  9 */ mizu.Opcode(&mizu.channelClose, 0, 220, 0),
+		/* 10 */ mizu.Opcode(&mizu.halt),
+
+		// worker A
+		/* 11 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(11),
+		/* 12 */ mizu.Opcode(&mizu.channelSend, 0, 220, mizu.Registers.t(2)),
+		/* 13 */ mizu.Opcode(&mizu.halt),
+		// worker B
+		/* 14 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(22),
+		/* 15 */ mizu.Opcode(&mizu.channelSend, 0, 220, mizu.Registers.t(3)),
+		/* 16 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	// The two workers race, so only the pair of values is determined.
+	immutable first = environment.memory[223];
+	immutable second = environment.memory[224];
+	assert(first + second == 11 + 22, "both workers' values arrived");
+	assert(first * second == 11 * 22, "each worker's value arrived once");
+	assert(environment.memory[221] == 0, "joinThread cleared the first handle");
+	assert(environment.memory[222] == 0, "joinThread cleared the second handle");
+	assert(environment.memory[220] == 0, "channelClose cleared the channel");
+}
+
+@system unittest {
+	// The blocking (rather than "try") mutex locks.
+	// Nothing else holds this mutex, so each lock is taken immediately.
+	static immutable mizu.Opcode[7] program = [
+		mizu.Opcode(&mizu.mutexCreate, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexWriteLock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexWriteUnlock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexReadLock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexReadUnlock, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.mutexFree, 0, mizu.Registers.t(0), 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "mutexFree cleared the handle");
+}
+
+@system unittest {
 	// Every remaining `pushType*`, emptied again with `clearTypeStack` so the stack is left the way the other FFI tests expect to find it.
 	static import mizu.ffi;
 
@@ -1217,6 +1334,121 @@ static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
 	assert(aborted, "an execution context that cannot be stored aborts");
 }
 
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// Coroutine back-pressure: the worker idles, so main deterministically fills the channel, then `channelSend` and `joinThread` rewind and yield.
+	enum mizu.Register data = 220, worker = 221, results = 222;
+	enum mizu.Opcode nop = mizu.Opcode(&mizu.add, 0, 0, 0); // Writes x0, which stays zero.
+
+	static immutable mizu.Opcode[27] program = [
+		/*  0 */ mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("wrk")),
+		/*  1 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(1), // capacity
+		/*  2 */ mizu.Opcode(&mizu.channelCreate, data, mizu.Registers.t(0)),
+		/*  3 */ mizu.Opcode(&mizu.channelCreate, results, mizu.Registers.t(0)),
+		/*  4 */ mizu.Opcode(&mizu.forkTo, worker, 200),
+		// Three values down a one-deep channel.
+		/*  5 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(11),
+		/*  6 */ mizu.Opcode(&mizu.channelSend, 0, data, mizu.Registers.t(1)),
+		/*  7 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(22),
+		/*  8 */ mizu.Opcode(&mizu.channelSend, 0, data, mizu.Registers.t(1)),
+		/*  9 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(33),
+		/* 10 */ mizu.Opcode(&mizu.channelSend, 0, data, mizu.Registers.t(1)),
+		// Join before reading the answer, so the join has something to wait on.
+		/* 11 */ mizu.Opcode(&mizu.joinThread, 0, worker, 0),
+		/* 12 */ mizu.Opcode(&mizu.channelReceive, mizu.Registers.t(2), results),
+		/* 13 */ mizu.Opcode(&mizu.channelClose, 0, data, 0),
+		/* 14 */ mizu.Opcode(&mizu.channelClose, 0, results, 0),
+		/* 15 */ mizu.Opcode(&mizu.halt),
+
+		// wrk: dawdle, then drain the channel and send back the total.
+		/* 16 */ mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("wrk")),
+		/* 17 */ nop,
+		/* 18 */ nop,
+		/* 19 */ nop,
+		/* 20 */ mizu.Opcode(&mizu.channelReceive, mizu.Registers.t(3), data),
+		/* 21 */ mizu.Opcode(&mizu.channelReceive, mizu.Registers.t(4), data),
+		/* 22 */ mizu.Opcode(&mizu.channelReceive, mizu.Registers.t(5), data),
+		/* 23 */ mizu.Opcode(&mizu.add, mizu.Registers.t(6), mizu.Registers.t(3), mizu.Registers.t(4)),
+		/* 24 */ mizu.Opcode(&mizu.add, mizu.Registers.t(6), mizu.Registers.t(6), mizu.Registers.t(5)),
+		/* 25 */ mizu.Opcode(&mizu.channelSend, 0, results, mizu.Registers.t(6)),
+		/* 26 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	// Every value crossed the channel, in order, despite it never holding more than one of them at a time.
+	assert(environment.memory[mizu.Registers.t(2)] == 11 + 22 + 33, "every value crossed the channel");
+	assert(environment.memory[worker] == 0, "joinThread cleared the handle");
+	assert(environment.memory[data] == 0, "channelClose cleared the data channel");
+	assert(environment.memory[results] == 0, "channelClose cleared the results channel");
+}
+
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// Coroutine try-locks refusing: the register is the lock, so a context sees its own mutex refuse; relocking a `pthread_rwlock` is undefined.
+	static immutable mizu.Opcode[10] program = [
+		/* 0 */ mizu.Opcode(&mizu.mutexCreate, mizu.Registers.t(0)),
+		/* 1 */ mizu.Opcode(&mizu.mutexTryWriteLock, mizu.Registers.t(1), mizu.Registers.t(0)),
+		// Write locked, so neither lock can be taken now.
+		/* 2 */ mizu.Opcode(&mizu.mutexTryWriteLock, mizu.Registers.t(2), mizu.Registers.t(0)),
+		/* 3 */ mizu.Opcode(&mizu.mutexTryReadLock, mizu.Registers.t(3), mizu.Registers.t(0)),
+		/* 4 */ mizu.Opcode(&mizu.mutexWriteUnlock, 0, mizu.Registers.t(0)),
+		// Read locked, which still excludes a writer.
+		/* 5 */ mizu.Opcode(&mizu.mutexTryReadLock, mizu.Registers.t(4), mizu.Registers.t(0)),
+		/* 6 */ mizu.Opcode(&mizu.mutexTryWriteLock, mizu.Registers.t(5), mizu.Registers.t(0)),
+		/* 7 */ mizu.Opcode(&mizu.mutexReadUnlock, 0, mizu.Registers.t(0)),
+		/* 8 */ mizu.Opcode(&mizu.mutexFree, 0, mizu.Registers.t(0), 0),
+		/* 9 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(1)] == 1, "mutexTryWriteLock took the free lock");
+	assert(environment.memory[mizu.Registers.t(2)] == 0, "a second writer is refused");
+	assert(environment.memory[mizu.Registers.t(3)] == 0, "a reader is refused while it is write locked");
+	assert(environment.memory[mizu.Registers.t(4)] == 1, "once unlocked, a reader fits");
+	assert(environment.memory[mizu.Registers.t(5)] == 0, "a writer is refused while it is read locked");
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "mutexFree cleared the handle");
+}
+
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// Coroutine blocking locks share the heap-allocated mutex across forked coroutines and yield until the worker unlocks it.
+	enum mizu.Register lock = mizu.Registers.t(0), gate = mizu.Registers.t(1), witness = mizu.Registers.t(2), worker = 220;
+
+	static immutable mizu.Opcode[19] handoff = [
+		/*  0 */ mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("wrk")),
+		/*  1 */ mizu.Opcode(&mizu.mutexCreate, lock),
+		/*  2 */ mizu.Opcode(&mizu.channelCreate, gate, mizu.Registers.zero),
+		/*  3 */ mizu.Opcode(&mizu.mutexWriteLock, 0, lock),
+		/*  4 */ mizu.Opcode(&mizu.forkTo, worker, 200),
+		/*  5 */ mizu.Opcode(&mizu.mutexWriteLock, 0, lock),   // blocks until worker unlocks
+		/*  6 */ mizu.Opcode(&mizu.channelSend, 0, gate, lock), // signal worker that main re-acquired write lock
+		/*  7 */ mizu.Opcode(&mizu.mutexReadLock, 0, lock),    // blocks until worker unlocks again
+		/*  8 */ mizu.Opcode(&mizu.loadImmediate, witness).setImmediate(1),
+		/*  9 */ mizu.Opcode(&mizu.joinThread, 0, worker, 0),
+		/* 10 */ mizu.Opcode(&mizu.mutexReadUnlock, 0, lock),
+		/* 11 */ mizu.Opcode(&mizu.mutexFree, 0, lock, 0),
+		/* 12 */ mizu.Opcode(&mizu.channelClose, 0, gate, 0),
+		/* 13 */ mizu.Opcode(&mizu.halt),
+
+		/* 14 */ mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("wrk")),
+		/* 15 */ mizu.Opcode(&mizu.mutexWriteUnlock, 0, lock),
+		/* 16 */ mizu.Opcode(&mizu.channelReceive, mizu.Registers.t(3), gate),
+		/* 17 */ mizu.Opcode(&mizu.mutexWriteUnlock, 0, lock),
+		/* 18 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(handoff[], environment);
+
+	assert(environment.memory[witness] == 1, "both blocking coroutine locks should complete");
+	assert(environment.memory[worker] == 0, "joinThread should clear worker handle");
+	assert(environment.memory[lock] == 0, "mutexFree should clear lock handle");
+}
+
 // Runs atomic instruction `instruction` with `a` holding `memory` and `b` `operand`, returning `out_` and updating `memory` to `a`'s final value.
 private ulong atomically(mizu.Instruction instruction, ref ulong memory, ulong operand = 0, ulong out_ = 0) @trusted {
 	mizu.Opcode[2] program = [mizu.Opcode(instruction, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
@@ -1322,6 +1554,35 @@ private ulong atomicallyThrough(mizu.Instruction instruction, ref ulong memory, 
 	assert(memory == ulong.max, "atomicFetchMinSignedPointer keeps -1 as the signed minimum");
 	assert(atomicallyThrough(&mizu.atomicFetchMaxSignedPointer, memory, 4) == ulong.max, "atomicFetchMaxSignedPointer returns the previous value");
 	assert(memory == 4, "atomicFetchMaxSignedPointer sees 4 as larger than signed -1");
+}
+
+@system unittest {
+	// Two threads hammer one counter through a pointer; a lost update would leave it short.
+	enum ulong iterations = 10_000;
+	static immutable mizu.Opcode[16] program = [
+		/*  0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+		/*  1 */ mizu.Opcode(&mizu.allocate, mizu.Registers.t(1), mizu.Registers.t(0)),
+		/*  2 */ mizu.Opcode(&mizu.pointerStoreU64, 0, mizu.Registers.zero, mizu.Registers.t(1)),
+		/*  3 */ mizu.Opcode(&mizu.forkRelativeImmediate, mizu.Registers.t(2)).setImmediateSigned(7), // -> 10
+		/*  4 */ mizu.Opcode(&mizu.forkRelativeImmediate, mizu.Registers.t(3)).setImmediateSigned(6), // -> 10
+		/*  5 */ mizu.Opcode(&mizu.joinThread, 0, mizu.Registers.t(2), 0),
+		/*  6 */ mizu.Opcode(&mizu.joinThread, 0, mizu.Registers.t(3), 0),
+		/*  7 */ mizu.Opcode(&mizu.atomicLoadPointer, mizu.Registers.t(4), mizu.Registers.t(1)),
+		/*  8 */ mizu.Opcode(&mizu.freeAllocated, 0, mizu.Registers.t(1), 0),
+		/*  9 */ mizu.Opcode(&mizu.halt),
+
+		// worker: add one to the shared counter `iterations` times.
+		/* 10 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(5)).setImmediate(iterations),
+		/* 11 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(6)).setImmediate(1),
+		/* 12 */ mizu.Opcode(&mizu.atomicFetchAddPointer, mizu.Registers.t(7), mizu.Registers.t(1), mizu.Registers.t(6)),
+		/* 13 */ mizu.Opcode(&mizu.subtract, mizu.Registers.t(5), mizu.Registers.t(5), mizu.Registers.t(6)),
+		/* 14 */ mizu.Opcode(&mizu.branchRelativeImmediate, mizu.Registers.t(7), mizu.Registers.t(5)).setBranchImmediate(-2),
+		/* 15 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(4)] == 2 * iterations, "no increment was lost");
 }
 
 static if (fp.testing.catchesAborts && assertsAbort)
@@ -1445,6 +1706,58 @@ private ulong checked(mizu.Instruction instruction, ulong left, ulong right = 0)
 	assert(environment.memory[mizu.Registers.t(4)] == 0x5678, "unaligned stack U16 round-trip should match");
 }
 
+@system unittest {
+	// Recoverable traps via `environment.errorHandler`: faulting instructions record `environment.trap`, invoke the handler, and return null without aborting.
+	static __gshared size_t handlerCalls = 0;
+	static __gshared mizu.Trap lastTrap;
+	static void onTrap(ref mizu.RegistersAndStack environment, mizu.Trap trap) @nogc nothrow {
+		++handlerCalls;
+		lastTrap = trap;
+	}
+
+	static mizu.Trap runExpectTrap(const(mizu.Opcode)[] program, ulong left = 0, ulong right = 0) @nogc nothrow {
+		mizu.RegistersAndStack environment;
+		mizu.setupEnvironment(environment, program);
+		environment.errorHandler = &onTrap;
+		environment.memory[mizu.Registers.t(0)] = left;
+		environment.memory[mizu.Registers.t(1)] = right;
+		assert(mizu.startFromEnvironment(program, environment) is null, "trapped program should unwind returning null");
+		return environment.trap;
+	}
+
+	handlerCalls = 0;
+
+	static immutable mizu.Opcode[2] divideByZero = [mizu.Opcode(&mizu.divide, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(divideByZero[], 10, 0).code == mizu.TrapCode.divisionByZero, "divide by zero should trap");
+
+	static immutable mizu.Opcode[2] remainderByZero = [mizu.Opcode(&mizu.remainder, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(remainderByZero[], 10, 0).code == mizu.TrapCode.divisionByZero, "remainder by zero should trap");
+
+	static immutable mizu.Opcode[2] signedDivideByZero = [mizu.Opcode(&mizu.divideSigned, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(signedDivideByZero[], 10, 0).code == mizu.TrapCode.divisionByZero, "divideSigned by zero should trap");
+
+	static immutable mizu.Opcode[2] signedDivideOverflow = [mizu.Opcode(&mizu.divideSigned, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(signedDivideOverflow[], cast(ulong) long.min, cast(ulong) -1L).code == mizu.TrapCode.signedOverflow, "long.min / -1 should trap");
+
+	static immutable mizu.Opcode[2] signedRemainderOverflow = [mizu.Opcode(&mizu.remainderSigned, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(signedRemainderOverflow[], cast(ulong) long.min, cast(ulong) -1L).code == mizu.TrapCode.signedOverflow, "long.min % -1 should trap");
+
+	static immutable mizu.Opcode[2] stackOverflow = [mizu.Opcode(&mizu.stackPushImmediate).setImmediate(cast(uint) mizu.stackSizeBytes + 8), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(stackOverflow[]).code == mizu.TrapCode.stackOverflow, "stackPushImmediate past stackSizeBytes should trap");
+
+	static immutable mizu.Opcode[2] stackUnderflow = [mizu.Opcode(&mizu.stackPopImmediate).setImmediate(8), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(stackUnderflow[]).code == mizu.TrapCode.stackUnderflow, "stackPopImmediate on empty stack should trap");
+
+	static immutable mizu.Opcode[2] closeMissingChannel = [mizu.Opcode(&mizu.channelClose, 0, mizu.Registers.zero, mizu.Registers.zero), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(closeMissingChannel[]).code == mizu.TrapCode.invalidHandle, "channelClose on null handle should trap");
+
+	static immutable mizu.Opcode[2] lockMissingMutex = [mizu.Opcode(&mizu.mutexWriteLock, 0, mizu.Registers.zero), mizu.Opcode(&mizu.halt)];
+	assert(runExpectTrap(lockMissingMutex[]).code == mizu.TrapCode.invalidHandle, "mutexWriteLock on null handle should trap");
+
+	assert(handlerCalls == 9, "errorHandler should have been invoked once per trap");
+	assert(lastTrap.code == mizu.TrapCode.invalidHandle, "lastTrap should reflect final trap");
+}
+
 static if (!mizu.config.noFFI && hasFFIBackend)
 @system unittest {
 	// Small integer FFI types (i8, u8, i16, u16) over both libffi and trampolines.
@@ -1565,6 +1878,52 @@ private mizu.TrapCode trapOf(const(mizu.Opcode)[] program, ref mizu.RegistersAnd
 	assert(trapOf(program[], environment) == mizu.TrapCode.divisionByZero, "remainderSigned by zero traps");
 }
 
+@system unittest {
+	// A channel too large to allocate traps rather than truncating its capacity.
+	static immutable mizu.Opcode[2] program = [mizu.Opcode(&mizu.channelCreate, mizu.Registers.t(1), mizu.Registers.t(0)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = ulong.max;
+	assert(trapOf(program[], environment) == mizu.TrapCode.allocationFailed, "an unallocatable channel traps");
+	assert(environment.memory[mizu.Registers.t(1)] == 0, "the refused channel leaves out_ alone");
+}
+
+@system unittest {
+	// A mutex that cannot be allocated traps.
+	static immutable mizu.Opcode[2] program = [mizu.Opcode(&mizu.mutexCreate, mizu.Registers.t(0)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(trapOf(program[], environment, 0) == mizu.TrapCode.allocationFailed, "a refused mutex allocation traps");
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "the refused mutex leaves out_ alone");
+}
+
+@system unittest {
+	// Every allocation a fork makes can be refused; each refusal traps without starting anything, until the budget lets the fork through.
+	static immutable mizu.Opcode[5] program = [
+		/* 0 */ mizu.Opcode(&mizu.forkRelativeImmediate, mizu.Registers.t(0)).setImmediateSigned(3), // -> 3
+		/* 1 */ mizu.Opcode(&mizu.joinThread, 0, mizu.Registers.t(0), 0),
+		/* 2 */ mizu.Opcode(&mizu.halt),
+		/* 3 */ mizu.Opcode(&mizu.halt),
+		/* 4 */ mizu.Opcode(&mizu.halt),
+	];
+	size_t refusals = 0;
+	bool forked = false;
+	foreach (budget; 0 .. 8) {
+		mizu.RegistersAndStack environment;
+		mizu.setupEnvironment(environment, program[]);
+		immutable trap = trapOf(program[], environment, budget);
+		if (trap == mizu.TrapCode.none) {
+			forked = true;
+			break;
+		}
+		assert(trap == mizu.TrapCode.allocationFailed || trap == mizu.TrapCode.threadError, "a refused fork reports why");
+		assert(environment.memory[mizu.Registers.t(0)] == 0, "a refused fork leaves out_ alone");
+		++refusals;
+	}
+	assert(refusals > 0, "the fork needs at least one allocation");
+	assert(forked, "the fork succeeds once its allocations are allowed");
+}
+
 static if (hasFFIBackend)
 @system unittest {
 	// FFI instructions with no interface, or too many library paths, trap instead of aborting under an errorHandler.
@@ -1657,4 +2016,37 @@ static if (mizu.noHardwareThreads)
 	fp.testing.restoreAllocator(previous);
 	assert(result is null, "the refused start returns null");
 	assert(lastTrapCode == mizu.TrapCode.allocationFailed, "the refused start reports allocationFailed");
+}
+
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// A coroutine still owned when the program ends, never joined, is freed with the scheduler.
+	static immutable mizu.Opcode[3] program = [
+		mizu.Opcode(&mizu.forkRelativeImmediate, mizu.Registers.t(0)).setImmediateSigned(2), // -> 2
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(0)] == 1, "the coroutine got the first handle after main's");
+}
+
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// When a slice ends, the scheduler skips a coroutine that already halted and returns to the one still running.
+	enum ulong iterations = 3 * mizu.config.coroutineReductionBudget;
+	static immutable mizu.Opcode[8] program = [
+		/* 0 */ mizu.Opcode(&mizu.forkRelativeImmediate, mizu.Registers.t(0)).setImmediateSigned(7), // -> 7
+		/* 1 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(iterations),
+		/* 2 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(1),
+		/* 3 */ mizu.Opcode(&mizu.subtract, mizu.Registers.t(1), mizu.Registers.t(1), mizu.Registers.t(2)),
+		/* 4 */ mizu.Opcode(&mizu.branchRelativeImmediate, 0, mizu.Registers.t(1)).setBranchImmediate(-1),
+		/* 5 */ mizu.Opcode(&mizu.joinThread, 0, mizu.Registers.t(0), 0),
+		/* 6 */ mizu.Opcode(&mizu.halt),
+		/* 7 */ mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(1)] == 0, "main counted down past several slices");
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "joinThread cleared the finished coroutine's handle");
 }

@@ -11,4 +11,5 @@ public import mizu.instructions.dbg;
 public import mizu.instructions.f32;
 public import mizu.instructions.f64;
 public import mizu.instructions.overflow;
+public import mizu.instructions.parallel;
 public import mizu.instructions.unsafe;
