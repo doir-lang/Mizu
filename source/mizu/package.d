@@ -5,4 +5,5 @@ public import mizu.config;
 public import mizu.instructions;
 public import mizu.lookup;
 public import mizu.opcode;
+public import mizu.serialize;
 public import mizu.verify;
