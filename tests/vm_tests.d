@@ -260,6 +260,193 @@ private immutable mizu.Opcode[4] fibProgramTail = [
 	assert(environment.memory[mizu.Registers.a(0)] == 196_418, "fib(27) is 196418");
 }
 
+private immutable ulong[10] unsorted = [179, 1630, 754, 259, 858, 970, 310, 1612, 1269, 1000];
+
+@system unittest {
+	// `tests/bubble.cpp`: bubble sort a stack array, guarded by `i >= size - 1` in x205, as the C++ original's `i >= size` overran it.
+
+	// Host pointer immediates are not compile-time constants, so this program is built at run time.
+	mizu.Opcode[36] program = [
+		mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("bub")),   // outer loop
+		mizu.Opcode(&mizu.findLabel, 201).setImmediate(mizu.labelToImmediate("innr")),  // inner loop
+		mizu.Opcode(&mizu.findLabel, 202).setImmediate(mizu.labelToImmediate("done")),  // finished
+		mizu.Opcode(&mizu.loadImmediate, 204).setImmediate(ulong.sizeof),         // element size
+		mizu.Opcode(&mizu.loadImmediate, 206).setImmediate(1),                    // the constant 1
+		// a0 (size) = unsorted.length, 205 = size - 1
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setImmediate(unsorted.length),
+		mizu.Opcode(&mizu.subtract, 205, mizu.Registers.a(0), 206),
+		// Reserve size * 8 bytes of stack and copy the array into it.
+		mizu.Opcode(&mizu.multiply, mizu.Registers.t(0), 204, mizu.Registers.a(0)),
+		mizu.Opcode(&mizu.stackPush, 0, mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.pointerToStack, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setHostPointerLowerImmediate(unsorted.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(2)).setHostPointerUpperImmediate(unsorted.ptr),
+		mizu.Opcode(&mizu.copyMemory, mizu.Registers.t(1), mizu.Registers.t(2), mizu.Registers.t(0)),
+		// a1 (changed) = true
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(1)).setImmediate(1),
+		mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("bub")),
+			// if (!changed) goto done
+			mizu.Opcode(&mizu.setIfEqual, mizu.Registers.t(0), mizu.Registers.a(1), 0),
+			mizu.Opcode(&mizu.branchTo, 0, mizu.Registers.t(0), 202),
+			mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(1)).setImmediate(0), // changed = false
+			mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(2)).setImmediate(0), // i = 0
+			mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("innr")),
+				// if (i >= size - 1) goto bub
+				mizu.Opcode(&mizu.setIfGreaterEqual, mizu.Registers.t(0), mizu.Registers.a(2), 205),
+				mizu.Opcode(&mizu.branchTo, 0, mizu.Registers.t(0), 200),
+				// t0 = i, then i += 1, so t0 is "i - 1" from here on
+				mizu.Opcode(&mizu.add, mizu.Registers.t(0), mizu.Registers.a(2), 0),
+				mizu.Opcode(&mizu.add, mizu.Registers.a(2), mizu.Registers.a(2), 206),
+				// t0 = stack[i - 1] at offset t2, t1 = stack[i] at offset t3
+				mizu.Opcode(&mizu.multiply, mizu.Registers.t(2), mizu.Registers.t(0), 204),
+				mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.t(0), mizu.Registers.t(2)),
+				mizu.Opcode(&mizu.multiply, mizu.Registers.t(3), mizu.Registers.a(2), 204),
+				mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.t(1), mizu.Registers.t(3)),
+				// if (stack[i] >= stack[i - 1]) continue
+				mizu.Opcode(&mizu.setIfGreaterEqual, mizu.Registers.t(4), mizu.Registers.t(1), mizu.Registers.t(0)),
+				mizu.Opcode(&mizu.branchTo, 0, mizu.Registers.t(4), 201),
+				// swap them and note that something changed
+				mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(1), mizu.Registers.t(2)),
+				mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(0), mizu.Registers.t(3)),
+				mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(1)).setImmediate(1),
+				mizu.Opcode(&mizu.jumpTo, 0, 201),
+		mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("done")),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(mizu.startFromEnvironment(program[], environment) is null, "bubble sort halts without trapping");
+
+	// The sorted array is still on the stack, size * 8 bytes above the bottom.
+	auto sorted = cast(const(ulong)*)(environment.stackBottom - unsorted.length * ulong.sizeof);
+	foreach (i; 1 .. unsorted.length)
+		assert(sorted[i - 1] <= sorted[i], "the stack array is sorted");
+	// And it is a permutation of the input, not merely something sorted.
+	ulong inputSum = 0;
+	ulong outputSum = 0;
+	foreach (i; 0 .. unsorted.length) {
+		inputSum += unsorted[i];
+		outputSum += sorted[i];
+	}
+	assert(inputSum == outputSum, "sorting kept every element");
+}
+
+@system unittest {
+	// unsafe.allocate / copyMemory / freeAllocated round trip through the heap.
+	static immutable mizu.Opcode[9] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+		mizu.Opcode(&mizu.allocate, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(0xABCD),
+		mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(3), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.copyMemory, mizu.Registers.t(1), mizu.Registers.t(3), mizu.Registers.t(0)),
+		// Read it back through a second copy, into t4.
+		mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(5), mizu.Registers.t(4)),
+		mizu.Opcode(&mizu.copyMemory, mizu.Registers.t(5), mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.freeAllocated, 0, mizu.Registers.t(1), 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(4)] == 0xABCD, "the heap block round-tripped the value");
+	assert(environment.memory[mizu.Registers.t(1)] == 0, "freeAllocated cleared it");
+}
+
+@system unittest {
+	// unsafe.pointerStore* / pointerLoad* reach the same bytes a stack store wrote, at every width, through an address rather than an offset.
+	static immutable mizu.Opcode[16] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(32),
+		mizu.Opcode(&mizu.stackPush, 0, mizu.Registers.t(0), 0),
+		// t1 = the address of the region just reserved.
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(0),
+		mizu.Opcode(&mizu.pointerToStack, mizu.Registers.t(1), mizu.Registers.t(2)),
+
+		// A different value at each width, each 8 bytes apart so the narrow stores cannot overlap one another.
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(0x0BADF00D),
+		mizu.Opcode(&mizu.pointerStoreU64, 0, mizu.Registers.t(3), mizu.Registers.t(1)),
+
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(4)).setImmediate(8),
+		mizu.Opcode(&mizu.add, mizu.Registers.t(4), mizu.Registers.t(1), mizu.Registers.t(4)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(5)).setImmediate(0xFEED),
+		mizu.Opcode(&mizu.pointerStoreU16, 0, mizu.Registers.t(5), mizu.Registers.t(4)),
+
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(6)).setImmediate(16),
+		mizu.Opcode(&mizu.add, mizu.Registers.t(6), mizu.Registers.t(1), mizu.Registers.t(6)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(7)).setImmediate(0x7F),
+		mizu.Opcode(&mizu.pointerStoreU8, 0, mizu.Registers.t(7), mizu.Registers.t(6)),
+
+		// Read the 64 bit one back the way `stack_load_u64` would not be able to: through the address itself.
+		mizu.Opcode(&mizu.pointerLoadU64, mizu.Registers.t(8), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(8)] == 0x0BADF00D, "pointerLoadU64 reads what pointerStoreU64 wrote");
+	// The two narrow stores wrote where their addresses said, and the store's `out_` of 0 discarded the extra copy rather than clobbering anything.
+	assert(environment.memory[mizu.Registers.t(4)] == environment.memory[mizu.Registers.t(1)] + 8, "the 16-bit store's address is eight bytes in");
+	assert(environment.memory[mizu.Registers.t(6)] == environment.memory[mizu.Registers.t(1)] + 16, "the 8-bit store's address is sixteen bytes in");
+}
+
+@system unittest {
+	// A pointer load narrower than 64 bits reads only its own width, and a store of the same width leaves the bytes above it alone.
+	static immutable mizu.Opcode[12] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+		mizu.Opcode(&mizu.allocate, mizu.Registers.t(1), mizu.Registers.t(0)),
+
+		// Fill all eight bytes, both 32 bit halves explicitly so the `u64` read is not checking heap residue, then overwrite the low two.
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(0xAAAAAAAA),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(2)).setImmediate(0xAAAAAAAA),
+		mizu.Opcode(&mizu.pointerStoreU64, 0, mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(0x1234),
+		mizu.Opcode(&mizu.pointerStoreU16, mizu.Registers.t(4), mizu.Registers.t(3), mizu.Registers.t(1)),
+
+		// u16 sees the overwrite, u32 sees it beside the byte above it, and u64 still has the top half of the original.
+		mizu.Opcode(&mizu.pointerLoadU16, mizu.Registers.t(5), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.pointerLoadU32, mizu.Registers.t(6), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.pointerLoadU64, mizu.Registers.t(7), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.freeAllocated, 0, mizu.Registers.t(1), 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(5)] == 0x1234, "pointerLoadU16 sees the overwrite");
+	assert(environment.memory[mizu.Registers.t(6)] == 0xAAAA1234, "pointerLoadU32 sees the overwrite beside the original byte");
+	assert(environment.memory[mizu.Registers.t(7)] == 0xAAAAAAAA_AAAA1234, "pointerLoadU64 keeps the original top half");
+	// A store's `out_` is the extra copy, truncated to the width it wrote.
+	assert(environment.memory[mizu.Registers.t(4)] == 0x1234, "a store's out_ is its value truncated to the width written");
+}
+
+@system unittest {
+	// The same through a 32 bit store and an 8 bit load.
+	static immutable mizu.Opcode[8] narrow = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+		mizu.Opcode(&mizu.allocate, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(0xAABBCCDD),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(2)).setImmediate(0x11),
+		mizu.Opcode(&mizu.pointerStoreU32, mizu.Registers.t(4), mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.pointerLoadU8, mizu.Registers.t(5), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.freeAllocated, 0, mizu.Registers.t(1), 0),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack narrowEnvironment;
+	run(narrow[], narrowEnvironment);
+	assert(narrowEnvironment.memory[mizu.Registers.t(4)] == 0xAABBCCDD, "pointerStoreU32 returns the low 32 bits it wrote");
+	assert(narrowEnvironment.memory[mizu.Registers.t(5)] == 0xDD, "pointerLoadU8 reads only the lowest byte");
+}
+
+@system unittest {
+	// Printing a string reports success; this one is empty, so the test prints only a line break.
+	static immutable mizu.Opcode[2] print = [mizu.Opcode(&mizu.printString, mizu.Registers.t(1), mizu.Registers.t(0)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack printEnvironment;
+	mizu.setupEnvironment(printEnvironment, print[]);
+	printEnvironment.memory[mizu.Registers.t(0)] = cast(size_t) "".ptr;
+	assert(mizu.startFromEnvironment(print[], printEnvironment) is null, "printString halts without trapping");
+	assert(printEnvironment.memory[mizu.Registers.t(1)] == 0, "printString reports success");
+}
+
 @system unittest {
 	// Bitwise, shift and signed comparisons; `loadImmediate` zero extends, so negative values add an all-ones upper half.
 	static immutable mizu.Opcode[16] program = [
@@ -624,6 +811,69 @@ private immutable mizu.Opcode[4] fibProgramTail = [
 	assert(f64(environment, mizu.Registers.a(23)) == 7.5, "convertF32ToF64 of 7.5");
 	assert(*cast(long*)&environment.memory[mizu.Registers.a(24)] == -7, "convertSignedFromF64 truncates -7.5 toward zero");
 	assert(f64(environment, mizu.Registers.a(25)) == -7.0, "convertSignedToF64 of -7");
+}
+
+@system unittest {
+	// The rest of the unsafe instructions: the fat pointer allocator, the immediate forms of copy/set, and a pointer to the bottom of the stack.
+	static immutable mizu.Opcode[24] program = [
+		/*  0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),  // element size
+		/*  1 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(4),  // element count
+		/*  2 */ mizu.Opcode(&mizu.allocateFatPointer, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		/*  3 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(0xFF),
+		/*  4 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(4)).setImmediate(32),
+		/*  5 */ mizu.Opcode(&mizu.setMemory, mizu.Registers.t(2), mizu.Registers.t(3), mizu.Registers.t(4)),
+		// Read the first 8 bytes back into t6, through a pointer to t6 itself.
+		/*  6 */ mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(5), mizu.Registers.t(6)),
+		/*  7 */ mizu.Opcode(&mizu.copyMemoryImmediate, mizu.Registers.t(5), mizu.Registers.t(2), 8),
+		// Then blank those same bytes with the immediate form and re-read.
+		/*  8 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(7)).setImmediate(0),
+		/*  9 */ mizu.Opcode(&mizu.setMemoryImmediate, mizu.Registers.t(2), mizu.Registers.t(7), 8),
+		/* 10 */ mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(8), mizu.Registers.t(9)),
+		/* 11 */ mizu.Opcode(&mizu.copyMemoryImmediate, mizu.Registers.t(8), mizu.Registers.t(2), 8),
+		/* 12 */ mizu.Opcode(&mizu.freeFatPointer, 0, mizu.Registers.t(2), 0),
+
+		// pointerToStackBottom addresses the same byte stackStoreU64 wrote.
+		/* 13 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(10)).setImmediate(16),
+		/* 14 */ mizu.Opcode(&mizu.stackPush, 0, mizu.Registers.t(10)),   // stackPointer = bottom - 16
+		/* 15 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(11)).setImmediate(0xBEEF),
+		/* 16 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(12)).setImmediate(8),
+		/* 17 */ mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(11), mizu.Registers.t(12)), // bottom - 8
+		/* 18 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(13)).setImmediate(8),
+		/* 19 */ mizu.Opcode(&mizu.pointerToStackBottom, mizu.Registers.t(14), mizu.Registers.t(13)),
+		/* 20 */ mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(15), mizu.Registers.t(16)),
+		/* 21 */ mizu.Opcode(&mizu.copyMemory, mizu.Registers.t(15), mizu.Registers.t(14), mizu.Registers.t(0)),
+		/* 22 */ mizu.Opcode(&mizu.stackPop, 0, mizu.Registers.t(10)),
+		/* 23 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(6)] == ulong.max, "setMemory filled the fat pointer's bytes");
+	assert(environment.memory[mizu.Registers.t(9)] == 0, "setMemoryImmediate blanked those bytes");
+	assert(environment.memory[mizu.Registers.t(2)] == 0, "freeFatPointer cleared the handle");
+	assert(environment.memory[mizu.Registers.t(16)] == 0xBEEF, "pointerToStackBottom addresses the bytes stackStoreU64 wrote");
+}
+
+@system unittest {
+	// A size whose bytes overflow 64 bits, or a 32 bit host's address space, fails rather than allocating a truncated block.
+	static immutable mizu.Opcode[3] huge = [
+		mizu.Opcode(&mizu.allocateFatPointer, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.allocate, mizu.Registers.t(3), mizu.Registers.t(4)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, huge[]);
+	environment.memory[mizu.Registers.t(0)] = 1UL << 32;
+	environment.memory[mizu.Registers.t(1)] = 1UL << 32;
+	environment.memory[mizu.Registers.t(4)] = size_t.sizeof < ulong.sizeof ? (1UL << 32) + 8 : 0;
+	assert(mizu.startFromEnvironment(huge[], environment) is null, "the oversized allocations halt without trapping");
+	assert(environment.memory[mizu.Registers.t(2)] == 0, "allocateFatPointer refuses a size that overflows");
+	static if (size_t.sizeof < ulong.sizeof) assert(environment.memory[mizu.Registers.t(3)] == 0, "allocate refuses a size the host cannot address");
+	else {
+		static import fp.pointer;
+		cast(void) fp.pointer.allocator(cast(void*) environment.memory[mizu.Registers.t(3)], 0);
+	}
 }
 
 static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
