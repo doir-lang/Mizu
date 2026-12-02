@@ -9,7 +9,7 @@
 	"dependencies": {
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "f65257e398e770d08f02268e18ef3654cef5bc88"
+			"version": "ab7dfc19f7183ada14740eff5cefea47e5f6f214"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
@@ -58,6 +58,45 @@
 			"lflags-freebsd": ["--export-dynamic"],
 			"lflags-osx": ["-export_dynamic"],
 			"versions": ["MizuNoHardwareThreads"]
+		},
+		{
+			"name": "example-fib",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "fib",
+			"mainSourceFile": "examples/fib.d",
+			"sourcePaths": ["source"],
+			"importPaths": ["source"]
+		},
+		{
+			"name": "example-bubble",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "bubble",
+			"mainSourceFile": "examples/bubble.d",
+			"sourcePaths": ["source"],
+			"importPaths": ["source"]
+		},
+		{
+			"name": "example-triangle",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "triangle",
+			"mainSourceFile": "examples/triangle.d",
+			"sourcePaths": ["source"],
+			"importPaths": ["source"]
+		},
+		{
+			"name": "example-threads",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "threads",
+			"mainSourceFile": "examples/threads.d",
+			"sourcePaths": ["source"],
+			"importPaths": ["source"],
+			"lflags-linux": ["--export-dynamic"],
+			"lflags-freebsd": ["--export-dynamic"],
+			"lflags-osx": ["-export_dynamic"]
 		}
 	]
 }
