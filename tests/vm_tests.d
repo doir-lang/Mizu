@@ -114,6 +114,26 @@ static if (fp.testing.catchesAborts)
 }
 
 @system unittest {
+	// Float math in the float registers, then read back as an integer.
+	static immutable mizu.Opcode[8] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(7),
+		mizu.Opcode(&mizu.convertToF64, mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(2),
+		mizu.Opcode(&mizu.convertToF64, mizu.Registers.t(1), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.divideF64, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.multiplyF64, mizu.Registers.t(3), mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.convertFromF64, mizu.Registers.t(4), mizu.Registers.t(3)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(*cast(double*)&environment.memory[mizu.Registers.t(2)] == 3.5, "divideF64 gives 3.5");
+	assert(environment.memory[mizu.Registers.t(4)] == 7, "multiplying back and converting gives the integer again");
+}
+
+@system unittest {
 	// f32 predicates: 0.0/0.0 is nan, 1.0/0.0 is infinity, -1.0 is negative.
 	static immutable mizu.Opcode[11] program = [
 		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediateF32(0.0f),
@@ -522,6 +542,88 @@ private immutable mizu.Opcode[4] fibProgramTail = [
 	assert(environment.memory[mizu.Registers.t(17)] == 7, "convertFromF32 truncates 7.5");
 	assert(*cast(long*)&environment.memory[mizu.Registers.t(19)] == -3, "convertSignedFromF32 truncates -3.75 toward zero");
 	assert(f32(environment, mizu.Registers.t(18)) == -3.0f, "convertSignedToF32 of -3");
+}
+
+@system unittest {
+	// The `f64` instructions, each constant loaded in two halves, with results in argument registers since there are only 20 temporaries.
+	static immutable mizu.Opcode[33] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setLowerImmediateF64(7.5),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(0)).setUpperImmediateF64(7.5),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setLowerImmediateF64(2.5),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(1)).setUpperImmediateF64(2.5),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setLowerImmediateF64(0.0),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(2)).setUpperImmediateF64(0.0),
+
+		mizu.Opcode(&mizu.addF64, mizu.Registers.a(0), mizu.Registers.t(0), mizu.Registers.t(1)),      // 10.0
+		mizu.Opcode(&mizu.subtractF64, mizu.Registers.a(1), mizu.Registers.t(0), mizu.Registers.t(1)), // 5.0
+		mizu.Opcode(&mizu.maxF64, mizu.Registers.a(2), mizu.Registers.t(1), mizu.Registers.t(0)),      // 7.5
+		mizu.Opcode(&mizu.minF64, mizu.Registers.a(3), mizu.Registers.t(1), mizu.Registers.t(0)),      // 2.5
+		mizu.Opcode(&mizu.squareRootF64, mizu.Registers.a(4), mizu.Registers.a(1)),                // sqrt(5)
+
+		mizu.Opcode(&mizu.setIfEqualF64, mizu.Registers.a(5), mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfNotEqualF64, mizu.Registers.a(6), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfLessF64, mizu.Registers.a(7), mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfGreaterEqualF64, mizu.Registers.a(8), mizu.Registers.t(0), mizu.Registers.t(1)),
+		// ... and the same comparisons the other way, so both answers are seen.
+		mizu.Opcode(&mizu.setIfEqualF64, mizu.Registers.a(9), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfNotEqualF64, mizu.Registers.a(10), mizu.Registers.t(0), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfLessF64, mizu.Registers.a(11), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfGreaterEqualF64, mizu.Registers.a(12), mizu.Registers.t(1), mizu.Registers.t(0)),
+
+		// nan and infinity, built the same way the f32 test builds them.
+		mizu.Opcode(&mizu.divideF64, mizu.Registers.a(13), mizu.Registers.t(2), mizu.Registers.t(2)),  // nan
+		mizu.Opcode(&mizu.divideF64, mizu.Registers.a(14), mizu.Registers.t(0), mizu.Registers.t(2)),  // +inf
+		mizu.Opcode(&mizu.setIfNanF64, mizu.Registers.a(15), mizu.Registers.a(13)),
+		mizu.Opcode(&mizu.setIfInfiniteF64, mizu.Registers.a(16), mizu.Registers.a(14)),
+		mizu.Opcode(&mizu.setIfNanF64, mizu.Registers.a(17), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfInfiniteF64, mizu.Registers.a(18), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.subtractF64, mizu.Registers.a(19), mizu.Registers.t(2), mizu.Registers.t(0)), // -7.5
+		mizu.Opcode(&mizu.setIfNegativeF64, mizu.Registers.a(20), mizu.Registers.a(19)),
+		mizu.Opcode(&mizu.setIfPositiveF64, mizu.Registers.a(21), mizu.Registers.t(0)),
+
+		// The two widths convert into each other, and signed integers convert in.
+		mizu.Opcode(&mizu.convertF64ToF32, mizu.Registers.a(22), mizu.Registers.t(0)),            // 7.5f
+		mizu.Opcode(&mizu.convertF32ToF64, mizu.Registers.a(23), mizu.Registers.a(22)),           // 7.5
+		mizu.Opcode(&mizu.convertSignedFromF64, mizu.Registers.a(24), mizu.Registers.a(19)),      // -7
+		mizu.Opcode(&mizu.convertSignedToF64, mizu.Registers.a(25), mizu.Registers.a(24)),        // -7.0
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	static double f64(ref mizu.RegistersAndStack state, mizu.Register register) @trusted {
+		return *cast(double*)&state.memory[register];
+	}
+
+	assert(f64(environment, mizu.Registers.a(0)) == 10.0, "addF64 of 7.5 and 2.5");
+	assert(f64(environment, mizu.Registers.a(1)) == 5.0, "subtractF64 of 7.5 and 2.5");
+	assert(f64(environment, mizu.Registers.a(2)) == 7.5, "maxF64 of 2.5 and 7.5");
+	assert(f64(environment, mizu.Registers.a(3)) == 2.5, "minF64 of 2.5 and 7.5");
+	immutable root = f64(environment, mizu.Registers.a(4));
+	assert(root * root - 5.0 < 1e-12, "squareRootF64(5) squared is not above 5");
+	assert(5.0 - root * root < 1e-12, "squareRootF64(5) squared is not below 5");
+
+	assert(environment.memory[mizu.Registers.a(5)] == 1, "setIfEqualF64 on equal values");
+	assert(environment.memory[mizu.Registers.a(6)] == 1, "setIfNotEqualF64 on different values");
+	assert(environment.memory[mizu.Registers.a(7)] == 1, "setIfLessF64 on a smaller value");
+	assert(environment.memory[mizu.Registers.a(8)] == 1, "setIfGreaterEqualF64 on a larger value");
+	assert(environment.memory[mizu.Registers.a(9)] == 0, "setIfEqualF64 on different values");
+	assert(environment.memory[mizu.Registers.a(10)] == 0, "setIfNotEqualF64 on equal values");
+	assert(environment.memory[mizu.Registers.a(11)] == 0, "setIfLessF64 on a larger value");
+	assert(environment.memory[mizu.Registers.a(12)] == 0, "setIfGreaterEqualF64 on a smaller value");
+
+	assert(environment.memory[mizu.Registers.a(15)] == 1, "setIfNanF64 sees 0/0 as nan");
+	assert(environment.memory[mizu.Registers.a(16)] == 1, "setIfInfiniteF64 sees 7.5/0 as infinite");
+	assert(environment.memory[mizu.Registers.a(17)] == 0, "setIfNanF64 sees 7.5 as a number");
+	assert(environment.memory[mizu.Registers.a(18)] == 0, "setIfInfiniteF64 sees 7.5 as finite");
+	assert(environment.memory[mizu.Registers.a(20)] == 1, "setIfNegativeF64 sees -7.5 as negative");
+	assert(environment.memory[mizu.Registers.a(21)] == 1, "setIfPositiveF64 sees 7.5 as positive");
+
+	assert(*cast(float*)&environment.memory[mizu.Registers.a(22)] == 7.5f, "convertF64ToF32 of 7.5");
+	assert(f64(environment, mizu.Registers.a(23)) == 7.5, "convertF32ToF64 of 7.5");
+	assert(*cast(long*)&environment.memory[mizu.Registers.a(24)] == -7, "convertSignedFromF64 truncates -7.5 toward zero");
+	assert(f64(environment, mizu.Registers.a(25)) == -7.0, "convertSignedToF64 of -7");
 }
 
 static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
