@@ -22,6 +22,13 @@ private void run(const(mizu.Opcode)[] program, ref mizu.RegistersAndStack enviro
 	assert(mizu.startFromEnvironment(program, environment) is null, "the program halts without trapping");
 }
 
+// `fp.testing.aborts` catches `fatal` everywhere but WASI; coverage builds throw on a failed assert instead, so assert-abort tests skip them.
+version(MizuCoverage) private enum bool assertsAbort = false;
+else private enum bool assertsAbort = true;
+
+// Whether the FFI instructions have libffi or trampolines behind them; the tests that also load libraries need a dynamic loader.
+private enum bool hasFFIBackend = !mizu.config.noLibFFI || mizu.config.ffiTrampolines;
+
 @system unittest {
 	// Arithmetic and immediates: t0 = 40, t1 = 2, t2 = t0 + t1, t3 = t0 / t1.
 	static immutable mizu.Opcode[6] program = [
@@ -886,6 +893,127 @@ static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
 	immutable aborted = fp.testing.aborts({ cast(void) mizu.startFromEnvironment(program[], environment); });
 	fp.testing.restoreAllocator(previous);
 	assert(aborted, "an execution context that cannot be stored aborts");
+}
+
+// Runs atomic instruction `instruction` with `a` holding `memory` and `b` `operand`, returning `out_` and updating `memory` to `a`'s final value.
+private ulong atomically(mizu.Instruction instruction, ref ulong memory, ulong operand = 0, ulong out_ = 0) @trusted {
+	mizu.Opcode[2] program = [mizu.Opcode(instruction, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = memory;
+	environment.memory[mizu.Registers.t(1)] = operand;
+	environment.memory[mizu.Registers.t(2)] = out_;
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the instruction halts without trapping");
+	memory = environment.memory[mizu.Registers.t(0)];
+	return environment.memory[mizu.Registers.t(2)];
+}
+
+@system unittest {
+	// Every atomic instruction's effect on its register and what it hands back in `out_`.
+	ulong memory = 5;
+	assert(atomically(&mizu.atomicFence, memory) == 0, "atomicFence returns nothing");
+	assert(memory == 5, "atomicFence leaves memory alone");
+	assert(atomically(&mizu.atomicLoad, memory) == 5, "atomicLoad reads the value");
+	assert(atomically(&mizu.atomicStore, memory, 6) == 6, "atomicStore returns the stored value");
+	assert(memory == 6, "atomicStore stores the operand");
+	assert(atomically(&mizu.atomicExchange, memory, 7) == 6, "atomicExchange returns the previous value");
+	assert(memory == 7, "atomicExchange stores the operand");
+
+	// A compare-exchange stores only when `out_` matches, and returns what it found either way.
+	assert(atomically(&mizu.atomicCompareExchange, memory, 9, 8) == 7, "atomicCompareExchange returns what it found");
+	assert(memory == 7, "atomicCompareExchange leaves memory alone when out_ does not match");
+	assert(atomically(&mizu.atomicCompareExchange, memory, 9, 7) == 7, "atomicCompareExchange returns what it found");
+	assert(memory == 9, "atomicCompareExchange stores the operand when out_ matches");
+
+	assert(atomically(&mizu.atomicFetchAdd, memory, 3) == 9, "atomicFetchAdd returns the previous value");
+	assert(memory == 12, "atomicFetchAdd stores the sum");
+	assert(atomically(&mizu.atomicFetchSubtract, memory, 13) == 12, "atomicFetchSubtract returns the previous value");
+	assert(memory == ulong.max, "atomicFetchSubtract stores the wrapped difference");
+	assert(atomically(&mizu.atomicFetchAnd, memory, 0b1100) == ulong.max, "atomicFetchAnd returns the previous value");
+	assert(memory == 0b1100, "atomicFetchAnd stores the bitwise and");
+	assert(atomically(&mizu.atomicFetchOr, memory, 0b1010) == 0b1100, "atomicFetchOr returns the previous value");
+	assert(memory == 0b1110, "atomicFetchOr stores the bitwise or");
+	assert(atomically(&mizu.atomicFetchXor, memory, 0b1010) == 0b1110, "atomicFetchXor returns the previous value");
+	assert(memory == 0b0100, "atomicFetchXor stores the bitwise xor");
+
+	// Unsigned min and max see -1 as the largest value; the signed ones as smaller than 4.
+	assert(atomically(&mizu.atomicFetchMax, memory, -1L) == 4, "atomicFetchMax returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMax sees -1 as the largest unsigned value");
+	assert(atomically(&mizu.atomicFetchMin, memory, 4) == ulong.max, "atomicFetchMin returns the previous value");
+	assert(memory == 4, "atomicFetchMin sees 4 as smaller than unsigned -1");
+	assert(atomically(&mizu.atomicFetchMaxSigned, memory, -1L) == 4, "atomicFetchMaxSigned returns the previous value");
+	assert(memory == 4, "atomicFetchMaxSigned sees 4 as larger than signed -1");
+	assert(atomically(&mizu.atomicFetchMinSigned, memory, -1L) == 4, "atomicFetchMinSigned returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMinSigned sees -1 as smaller than signed 4");
+	assert(atomically(&mizu.atomicFetchMinSigned, memory, 4) == ulong.max, "atomicFetchMinSigned returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMinSigned keeps -1 as the signed minimum");
+	assert(atomically(&mizu.atomicFetchMaxSigned, memory, 4) == ulong.max, "atomicFetchMaxSigned returns the previous value");
+	assert(memory == 4, "atomicFetchMaxSigned sees 4 as larger than signed -1");
+}
+
+// Runs pointer atomic instruction `instruction` with `a` pointing at `memory` and `b` holding `operand`, returning `out_`.
+private ulong atomicallyThrough(mizu.Instruction instruction, ref ulong memory, ulong operand = 0, ulong out_ = 0) @trusted {
+	mizu.Opcode[2] program = [mizu.Opcode(instruction, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = cast(ulong) &memory;
+	environment.memory[mizu.Registers.t(1)] = operand;
+	environment.memory[mizu.Registers.t(2)] = out_;
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the instruction halts without trapping");
+	return environment.memory[mizu.Registers.t(2)];
+}
+
+@system unittest {
+	// The pointer twins do the same to the memory they are pointed at.
+	ulong memory = 5;
+	assert(atomicallyThrough(&mizu.atomicLoadPointer, memory) == 5, "atomicLoadPointer reads the value");
+	assert(atomicallyThrough(&mizu.atomicStorePointer, memory, 6) == 6, "atomicStorePointer returns the stored value");
+	assert(memory == 6, "atomicStorePointer stores the operand");
+	assert(atomicallyThrough(&mizu.atomicExchangePointer, memory, 7) == 6, "atomicExchangePointer returns the previous value");
+	assert(memory == 7, "atomicExchangePointer stores the operand");
+
+	assert(atomicallyThrough(&mizu.atomicCompareExchangePointer, memory, 9, 8) == 7, "atomicCompareExchangePointer returns what it found");
+	assert(memory == 7, "atomicCompareExchangePointer leaves memory alone when out_ does not match");
+	assert(atomicallyThrough(&mizu.atomicCompareExchangePointer, memory, 9, 7) == 7, "atomicCompareExchangePointer returns what it found");
+	assert(memory == 9, "atomicCompareExchangePointer stores the operand when out_ matches");
+
+	assert(atomicallyThrough(&mizu.atomicFetchAddPointer, memory, 3) == 9, "atomicFetchAddPointer returns the previous value");
+	assert(memory == 12, "atomicFetchAddPointer stores the sum");
+	assert(atomicallyThrough(&mizu.atomicFetchSubtractPointer, memory, 13) == 12, "atomicFetchSubtractPointer returns the previous value");
+	assert(memory == ulong.max, "atomicFetchSubtractPointer stores the wrapped difference");
+	assert(atomicallyThrough(&mizu.atomicFetchAndPointer, memory, 0b1100) == ulong.max, "atomicFetchAndPointer returns the previous value");
+	assert(memory == 0b1100, "atomicFetchAndPointer stores the bitwise and");
+	assert(atomicallyThrough(&mizu.atomicFetchOrPointer, memory, 0b1010) == 0b1100, "atomicFetchOrPointer returns the previous value");
+	assert(memory == 0b1110, "atomicFetchOrPointer stores the bitwise or");
+	assert(atomicallyThrough(&mizu.atomicFetchXorPointer, memory, 0b1010) == 0b1110, "atomicFetchXorPointer returns the previous value");
+	assert(memory == 0b0100, "atomicFetchXorPointer stores the bitwise xor");
+
+	assert(atomicallyThrough(&mizu.atomicFetchMaxPointer, memory, -1L) == 4, "atomicFetchMaxPointer returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMaxPointer sees -1 as the largest unsigned value");
+	assert(atomicallyThrough(&mizu.atomicFetchMinPointer, memory, 4) == ulong.max, "atomicFetchMinPointer returns the previous value");
+	assert(memory == 4, "atomicFetchMinPointer sees 4 as smaller than unsigned -1");
+	assert(atomicallyThrough(&mizu.atomicFetchMaxSignedPointer, memory, -1L) == 4, "atomicFetchMaxSignedPointer returns the previous value");
+	assert(memory == 4, "atomicFetchMaxSignedPointer sees 4 as larger than signed -1");
+	assert(atomicallyThrough(&mizu.atomicFetchMinSignedPointer, memory, -1L) == 4, "atomicFetchMinSignedPointer returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMinSignedPointer sees -1 as smaller than signed 4");
+	assert(atomicallyThrough(&mizu.atomicFetchMinSignedPointer, memory, 4) == ulong.max, "atomicFetchMinSignedPointer returns the previous value");
+	assert(memory == ulong.max, "atomicFetchMinSignedPointer keeps -1 as the signed minimum");
+	assert(atomicallyThrough(&mizu.atomicFetchMaxSignedPointer, memory, 4) == ulong.max, "atomicFetchMaxSignedPointer returns the previous value");
+	assert(memory == 4, "atomicFetchMaxSignedPointer sees 4 as larger than signed -1");
+}
+
+static if (fp.testing.catchesAborts && assertsAbort)
+@system unittest {
+	// The pointer twins assert their address is aligned rather than tearing silently.
+	static immutable mizu.Opcode[4] program = [
+		mizu.Opcode(&mizu.pointerToRegister, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(1),
+		mizu.Opcode(&mizu.add, mizu.Registers.t(1), mizu.Registers.t(1), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.atomicLoadPointer, mizu.Registers.t(3), mizu.Registers.t(1)),
+	];
+
+	mizu.RegistersAndStack environment;
+	assert(fp.testing.aborts(() @trusted { run(program[], environment); }), "an unaligned atomic address aborts");
 }
 
 // Runs the single checked instruction `instruction` on `left` and `right`, returning its `out_`.
