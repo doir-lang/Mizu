@@ -28,6 +28,41 @@ else private enum bool assertsAbort = true;
 
 // Whether the FFI instructions have libffi or trampolines behind them; the tests that also load libraries need a dynamic loader.
 private enum bool hasFFIBackend = !mizu.config.noLibFFI || mizu.config.ffiTrampolines;
+private enum bool callsForeign = hasFFIBackend && fp.io.library.dynamicLoadingSupported;
+
+// Host functions the FFI tests call through library handle zero, the executable itself; exported so Windows' `GetProcAddress` finds them too.
+export extern(C) {
+	/// A pointer in and a `u64` out.
+	ulong mizuTestLength(const(char)* text) @nogc nothrow {
+		static import fp.string;
+		return fp.string.sliceTerminated(text).length;
+	}
+
+	/// An `i32` in and an `i32` out, for the signed 32 bit call path.
+	int mizuTestNegate(int value) @nogc nothrow { return -value; }
+
+	/// A pointer in and nothing out, for the call path that has no result; it counts its calls, so a test can tell it really ran.
+	void mizuTestDiscard(void*) @nogc nothrow { ++mizuTestDiscardCalls; }
+}
+
+// How many times `mizuTestDiscard` has been called.
+private __gshared uint mizuTestDiscardCalls = 0;
+
+// Host functions for the test that passes every type through a foreign call, each checking its arguments and returning a value built from them.
+private extern(C) {
+	int mizuTestMixed(uint first, long second, float third, double fourth) @nogc nothrow {
+		if (first != 7) return 0;
+		if (second != -(1L << 40)) return 0;
+		if (third != 1.5f) return 0;
+		if (fourth != -2.25) return 0;
+		return -42;
+	}
+	uint mizuTestUnsigned(int value) @nogc nothrow { return cast(uint) -value; }
+	ulong mizuTestWide(ulong wide, uint narrow) @nogc nothrow { return wide + narrow; }
+	float mizuTestHalf(double value) @nogc nothrow { return cast(float) (value / 2); }
+	double mizuTestSum(float first, float second, double third) @nogc nothrow { return first + second + third; }
+	void* mizuTestOffset(void* pointer, int by) @nogc nothrow { return pointer + by; }
+}
 
 @system unittest {
 	// Arithmetic and immediates: t0 = 40, t1 = 2, t2 = t0 + t1, t3 = t0 / t1.
@@ -452,6 +487,74 @@ private immutable ulong[10] unsorted = [179, 1630, 754, 259, 858, 970, 310, 1612
 	printEnvironment.memory[mizu.Registers.t(0)] = cast(size_t) "".ptr;
 	assert(mizu.startFromEnvironment(print[], printEnvironment) is null, "printString halts without trapping");
 	assert(printEnvironment.memory[mizu.Registers.t(1)] == 0, "printString reports success");
+}
+
+static if (callsForeign)
+@system unittest {
+	// `mizuTestLength("Hello 世界")` through libffi, found through library handle zero, the host executable.
+	static import mizu.ffi;
+
+	static immutable char[13] subject = "Hello 世界\0"; // 12 bytes plus terminator
+	static immutable char[16] symbol = "mizuTestLength\0\0";
+
+	mizu.Opcode[13] program = [
+		// Describe u64 mizuTestLength(void*).
+		mizu.Opcode(&mizu.ffi.pushTypeU64),
+		mizu.Opcode(&mizu.ffi.pushTypePointer),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		// 202 = &mizuTestLength
+		mizu.Opcode(&mizu.loadImmediate, 203).setHostPointerLowerImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, 203).setHostPointerUpperImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.ffi.loadLibraryFunction, 202, 0, 203),
+		// a0 = &subject
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setHostPointerLowerImmediate(subject.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.a(0)).setHostPointerUpperImmediate(subject.ptr),
+		// t0 = mizuTestLength(a0)
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(0), 202, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the program halts without trapping");
+
+	assert(environment.memory[202] != 0, "loadLibraryFunction found mizuTestLength in the host");
+	assert(environment.memory[mizu.Registers.t(0)] == 12, "mizuTestLength counted the bytes");
+	assert(environment.memory[201] == 0, "freeInterface cleared it");
+}
+
+static if (callsForeign)
+@system unittest {
+	// The void call path, which hands libffi a null return slot; `mizuTestDiscard`'s counter is the only evidence it ran.
+	static import mizu.ffi;
+
+	static immutable char[18] symbol = "mizuTestDiscard\0\0\0";
+
+	immutable before = mizuTestDiscardCalls;
+
+	mizu.Opcode[9] program = [
+		mizu.Opcode(&mizu.ffi.pushTypeVoid),
+		mizu.Opcode(&mizu.ffi.pushTypePointer),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		mizu.Opcode(&mizu.loadImmediate, 203).setHostPointerLowerImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, 203).setHostPointerUpperImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.ffi.loadLibraryFunction, 202, 0, 203),
+		// a0 is still zero, and the callee ignores it anyway.
+		mizu.Opcode(&mizu.ffi.call, 0, 202, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the program halts without trapping");
+
+	assert(environment.memory[202] != 0, "loadLibraryFunction found mizuTestDiscard in the host");
+	assert(mizuTestDiscardCalls == before + 1, "the void call reached mizuTestDiscard");
+	assert(environment.memory[201] == 0, "freeInterface cleared it");
 }
 
 @system unittest {
@@ -883,6 +986,225 @@ private immutable ulong[10] unsorted = [179, 1630, 754, 259, 858, 970, 310, 1612
 	}
 }
 
+@system unittest {
+	// Every remaining `pushType*`, emptied again with `clearTypeStack` so the stack is left the way the other FFI tests expect to find it.
+	static import mizu.ffi;
+
+	static immutable mizu.Opcode[9] program = [
+		mizu.Opcode(&mizu.ffi.pushTypeU32),
+		mizu.Opcode(&mizu.ffi.pushTypeI64),
+		mizu.Opcode(&mizu.ffi.pushTypeU64),
+		mizu.Opcode(&mizu.ffi.pushTypeF32),
+		mizu.Opcode(&mizu.ffi.pushTypeF64),
+		mizu.Opcode(&mizu.ffi.pushTypeVoid),
+		mizu.Opcode(&mizu.ffi.pushTypePointer),
+		mizu.Opcode(&mizu.ffi.clearTypeStack),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+}
+
+static if (callsForeign)
+@system unittest {
+	// A foreign call taking and returning `int32_t`: mizuTestNegate(-5).
+	static import mizu.ffi;
+
+	static immutable char[16] symbol = "mizuTestNegate\0\0";
+
+	mizu.Opcode[10] program = [
+		mizu.Opcode(&mizu.ffi.pushTypeI32), // return type
+		mizu.Opcode(&mizu.ffi.pushTypeI32), // argument type
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		mizu.Opcode(&mizu.loadImmediate, 203).setHostPointerLowerImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, 203).setHostPointerUpperImmediate(symbol.ptr),
+		mizu.Opcode(&mizu.ffi.loadLibraryFunction, 202, 0, 203),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setImmediate(0xFFFFFFFB), // -5 as i32
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(0), 202, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the program halts without trapping");
+
+	assert(environment.memory[202] != 0, "loadLibraryFunction found mizuTestNegate in the host");
+	assert(cast(int) environment.memory[mizu.Registers.t(0)] == 5, "mizuTestNegate(-5) returned 5");
+	assert(environment.memory[201] == 0, "freeInterface cleared it");
+}
+
+static if (hasFFIBackend)
+@system unittest {
+	// Every type, as an argument and as a result, through function pointers placed in 210-215 and arguments staged in 220-232.
+	static import mizu.ffi;
+
+	// a(i) = staged register `from`.
+	static mizu.Opcode argument(size_t index, mizu.Register from) { return mizu.Opcode(&mizu.add, mizu.Registers.a(index), from, mizu.Registers.zero); }
+
+	static immutable mizu.Opcode[] program = [
+		// t0 = mizuTestMixed(7, -2^40, 1.5f, -2.25)
+		mizu.Opcode(&mizu.ffi.pushTypeI32), mizu.Opcode(&mizu.ffi.pushTypeU32), mizu.Opcode(&mizu.ffi.pushTypeI64), mizu.Opcode(&mizu.ffi.pushTypeF32), mizu.Opcode(&mizu.ffi.pushTypeF64),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 220), argument(1, 221), argument(2, 222), argument(3, 223),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(0), 210, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		// t1 = mizuTestUnsigned(5)
+		mizu.Opcode(&mizu.ffi.pushTypeU32), mizu.Opcode(&mizu.ffi.pushTypeI32),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 224),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(1), 211, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		// t2 = mizuTestWide(2^40, 3)
+		mizu.Opcode(&mizu.ffi.pushTypeU64), mizu.Opcode(&mizu.ffi.pushTypeU64), mizu.Opcode(&mizu.ffi.pushTypeU32),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 225), argument(1, 226),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(2), 212, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		// t3 = mizuTestHalf(5.0)
+		mizu.Opcode(&mizu.ffi.pushTypeF32), mizu.Opcode(&mizu.ffi.pushTypeF64),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 227),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(3), 213, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		// t4 = mizuTestSum(1.5f, 2.5f, 0.25)
+		mizu.Opcode(&mizu.ffi.pushTypeF64), mizu.Opcode(&mizu.ffi.pushTypeF32), mizu.Opcode(&mizu.ffi.pushTypeF32), mizu.Opcode(&mizu.ffi.pushTypeF64),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 228), argument(1, 229), argument(2, 230),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(4), 214, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		// t5 = mizuTestOffset(&buffer, 3)
+		mizu.Opcode(&mizu.ffi.pushTypePointer), mizu.Opcode(&mizu.ffi.pushTypePointer), mizu.Opcode(&mizu.ffi.pushTypeI32),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		argument(0, 231), argument(1, 232),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(5), 215, 201),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, 201, 0),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	static ubyte[8] buffer;
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program);
+	auto memory = environment.memory.ptr;
+	memory[210] = cast(size_t) &mizuTestMixed;
+	memory[211] = cast(size_t) &mizuTestUnsigned;
+	memory[212] = cast(size_t) &mizuTestWide;
+	memory[213] = cast(size_t) &mizuTestHalf;
+	memory[214] = cast(size_t) &mizuTestSum;
+	memory[215] = cast(size_t) &mizuTestOffset;
+	memory[220] = 7;
+	memory[221] = -(1L << 40);
+	mizu.floatRegister!float(memory, 222) = 1.5f;
+	mizu.floatRegister!double(memory, 223) = -2.25;
+	memory[224] = 5;
+	memory[225] = 1UL << 40;
+	memory[226] = 3;
+	mizu.floatRegister!double(memory, 227) = 5.0;
+	mizu.floatRegister!float(memory, 228) = 1.5f;
+	mizu.floatRegister!float(memory, 229) = 2.5f;
+	mizu.floatRegister!double(memory, 230) = 0.25;
+	memory[231] = cast(size_t) buffer.ptr;
+	memory[232] = 3;
+	assert(mizu.startFromEnvironment(program, environment) is null, "the program halts without trapping");
+
+	assert(memory[mizu.Registers.t(0)] == cast(ulong) -42L, "i32 results are sign extended");
+	assert(memory[mizu.Registers.t(1)] == 0xFFFF_FFFB, "u32 results are zero extended");
+	assert(memory[mizu.Registers.t(2)] == (1UL << 40) + 3, "u64 arguments and results pass through");
+	assert(mizu.floatRegister!float(memory, mizu.Registers.t(3)) == 2.5f, "a double argument narrows to a float result");
+	assert(mizu.floatRegister!double(memory, mizu.Registers.t(4)) == 4.25, "float and double arguments sum to a double");
+	assert(memory[mizu.Registers.t(5)] == cast(size_t) (buffer.ptr + 3), "pointer arguments and results pass through");
+	assert(memory[201] == 0, "freeInterface cleared it");
+}
+
+static if (callsForeign)
+@system unittest {
+	// Library loading: a name that cannot resolve, and a list of non-path names holding the C library, exercising the loader's search.
+	static import mizu.ffi;
+	static import mizu.ffi.instructions;
+
+	version(Windows) {
+		static immutable char[7] first = "msvcrt\0";
+		static immutable char[9] second = "ucrtbase\0";
+	} else {
+		static immutable char[10] first = "libc.so.6\0";
+		static immutable char[18] second = "libSystem.B.dylib\0";
+	}
+	static immutable char[32] missing = "mizu_definitely_not_a_library\0\0\0";
+
+	mizu.Opcode[10] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setHostPointerLowerImmediate(first.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.a(0)).setHostPointerUpperImmediate(first.ptr),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(1)).setHostPointerLowerImmediate(second.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.a(1)).setHostPointerUpperImmediate(second.ptr),
+		mizu.Opcode(&mizu.ffi.instructions.loadFirstFound, mizu.Registers.t(0)).setImmediate(2),
+
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setHostPointerLowerImmediate(missing.ptr),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(1)).setHostPointerUpperImmediate(missing.ptr),
+		mizu.Opcode(&mizu.ffi.loadLibrary, mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the program halts without trapping");
+
+	assert(environment.memory[mizu.Registers.t(0)] != 0, "loadFirstFound loaded one of the C runtime's names");
+	assert(environment.memory[mizu.Registers.t(2)] == 0, "loadLibrary refuses a library that does not exist");
+
+	assert(fp.io.library.close(cast(fp.io.library.Library*) environment.memory[mizu.Registers.t(0)]), "the loaded C runtime closes");
+}
+
+static if (fp.testing.catchesAborts && hasFFIBackend)
+@system unittest {
+	// An interface has to describe at least a return type, so building one from an empty type stack is fatal.
+	static import mizu.ffi;
+
+	static immutable mizu.Opcode[3] program = [
+		mizu.Opcode(&mizu.ffi.clearTypeStack),
+		mizu.Opcode(&mizu.ffi.createInterface, 201),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	assert(fp.testing.aborts({ run(program[], environment); }), "an interface with no return type aborts");
+}
+
+static if (fp.testing.catchesAborts && hasFFIBackend)
+@system unittest {
+	// A signature wider than the argument registers is fatal, before the function pointer (here, null) is ever used.
+	static import mizu.ffi;
+
+	enum size_t tooMany = mizu.argumentCount + 1;
+	mizu.Opcode[tooMany + 5] program;
+	program[0] = mizu.Opcode(&mizu.ffi.clearTypeStack);
+	program[1] = mizu.Opcode(&mizu.ffi.pushTypeU64); // the return type
+	foreach (i; 0 .. tooMany)
+		program[2 + i] = mizu.Opcode(&mizu.ffi.pushTypeU64);
+	program[2 + tooMany] = mizu.Opcode(&mizu.ffi.createInterface, 201);
+	program[3 + tooMany] = mizu.Opcode(&mizu.ffi.call, 0, 0, 201);
+	program[4 + tooMany] = mizu.Opcode(&mizu.halt);
+
+	mizu.RegistersAndStack environment;
+	assert(fp.testing.aborts({ run(program[], environment); }), "a signature wider than the argument registers aborts");
+}
+
+static if (fp.testing.catchesAborts && hasFFIBackend)
+@system unittest {
+	// A type stack that cannot grow is fatal.
+	static import mizu.ffi;
+
+	static immutable mizu.Opcode[2] push = [mizu.Opcode(&mizu.ffi.pushTypeU64), mizu.Opcode(&mizu.halt)];
+	static immutable mizu.Opcode[2] clear = [mizu.Opcode(&mizu.ffi.clearTypeStack), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	auto previous = fp.testing.limitAllocations(0);
+	immutable aborted = fp.testing.aborts({ foreach (i; 0 .. 1 << 20) run(push[], environment); });
+	fp.testing.restoreAllocator(previous);
+	assert(aborted, "a type stack that cannot grow aborts");
+	run(clear[], environment);
+}
+
 static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
 @system unittest {
 	// An execution context that cannot be stored traps (aborts when errorHandler is null).
@@ -1123,6 +1445,81 @@ private ulong checked(mizu.Instruction instruction, ulong left, ulong right = 0)
 	assert(environment.memory[mizu.Registers.t(4)] == 0x5678, "unaligned stack U16 round-trip should match");
 }
 
+static if (!mizu.config.noFFI && hasFFIBackend)
+@system unittest {
+	// Small integer FFI types (i8, u8, i16, u16) over both libffi and trampolines.
+	static import mizu.ffi;
+	static extern(C) byte addI8(byte left, byte right) @nogc nothrow { return cast(byte)(left + right); }
+	static extern(C) ubyte addU8(ubyte left, ubyte right) @nogc nothrow { return cast(ubyte)(left + right); }
+	static extern(C) short addI16(short left, short right) @nogc nothrow { return cast(short)(left + right); }
+	static extern(C) ushort addU16(ushort left, ushort right) @nogc nothrow { return cast(ushort)(left + right); }
+
+	static immutable mizu.Opcode[7] programI8 = [
+		mizu.Opcode(&mizu.ffi.pushTypeI8),
+		mizu.Opcode(&mizu.ffi.pushTypeI8),
+		mizu.Opcode(&mizu.ffi.pushTypeI8),
+		mizu.Opcode(&mizu.ffi.createInterface, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, programI8[]);
+	environment.memory[mizu.Registers.t(0)] = cast(size_t) &addI8;
+	environment.memory[mizu.Registers.a(0)] = cast(ulong) -10L;
+	environment.memory[mizu.Registers.a(1)] = 3;
+	assert(mizu.startFromEnvironment(programI8[], environment) is null, "i8 FFI program should halt");
+	assert(cast(byte) environment.memory[mizu.Registers.t(2)] == -7, "addI8(-10, 3) should return -7");
+
+	static immutable mizu.Opcode[7] programU8 = [
+		mizu.Opcode(&mizu.ffi.pushTypeU8),
+		mizu.Opcode(&mizu.ffi.pushTypeU8),
+		mizu.Opcode(&mizu.ffi.pushTypeU8),
+		mizu.Opcode(&mizu.ffi.createInterface, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.setupEnvironment(environment, programU8[]);
+	environment.memory[mizu.Registers.t(0)] = cast(size_t) &addU8;
+	environment.memory[mizu.Registers.a(0)] = 200;
+	environment.memory[mizu.Registers.a(1)] = 50;
+	assert(mizu.startFromEnvironment(programU8[], environment) is null, "u8 FFI program should halt");
+	assert(cast(ubyte) environment.memory[mizu.Registers.t(2)] == 250, "addU8(200, 50) should return 250");
+
+	static immutable mizu.Opcode[7] programI16 = [
+		mizu.Opcode(&mizu.ffi.pushTypeI16),
+		mizu.Opcode(&mizu.ffi.pushTypeI16),
+		mizu.Opcode(&mizu.ffi.pushTypeI16),
+		mizu.Opcode(&mizu.ffi.createInterface, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.setupEnvironment(environment, programI16[]);
+	environment.memory[mizu.Registers.t(0)] = cast(size_t) &addI16;
+	environment.memory[mizu.Registers.a(0)] = cast(ulong) -1000L;
+	environment.memory[mizu.Registers.a(1)] = 250;
+	assert(mizu.startFromEnvironment(programI16[], environment) is null, "i16 FFI program should halt");
+	assert(cast(short) environment.memory[mizu.Registers.t(2)] == -750, "addI16(-1000, 250) should return -750");
+
+	static immutable mizu.Opcode[7] programU16 = [
+		mizu.Opcode(&mizu.ffi.pushTypeU16),
+		mizu.Opcode(&mizu.ffi.pushTypeU16),
+		mizu.Opcode(&mizu.ffi.pushTypeU16),
+		mizu.Opcode(&mizu.ffi.createInterface, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.callWithReturn, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.freeInterface, 0, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.setupEnvironment(environment, programU16[]);
+	environment.memory[mizu.Registers.t(0)] = cast(size_t) &addU16;
+	environment.memory[mizu.Registers.a(0)] = 40_000;
+	environment.memory[mizu.Registers.a(1)] = 20_000;
+	assert(mizu.startFromEnvironment(programU16[], environment) is null, "u16 FFI program should halt");
+	assert(cast(ushort) environment.memory[mizu.Registers.t(2)] == 60_000, "addU16(40000, 20000) should return 60000");
+}
+
 // The code of the last trap `recordLastTrap` caught.
 private __gshared mizu.TrapCode lastTrapCode;
 
@@ -1166,6 +1563,85 @@ private mizu.TrapCode trapOf(const(mizu.Opcode)[] program, ref mizu.RegistersAnd
 	mizu.setupEnvironment(environment, program[]);
 	environment.memory[mizu.Registers.t(0)] = 10;
 	assert(trapOf(program[], environment) == mizu.TrapCode.divisionByZero, "remainderSigned by zero traps");
+}
+
+static if (hasFFIBackend)
+@system unittest {
+	// FFI instructions with no interface, or too many library paths, trap instead of aborting under an errorHandler.
+	static import mizu.ffi.instructions;
+
+	static immutable mizu.Opcode[3] empty = [mizu.Opcode(&mizu.ffi.instructions.clearTypeStack), mizu.Opcode(&mizu.ffi.instructions.createInterface, 201), mizu.Opcode(&mizu.halt)];
+	static immutable mizu.Opcode[2] freeMissing = [mizu.Opcode(&mizu.ffi.instructions.freeInterface, 0, mizu.Registers.zero), mizu.Opcode(&mizu.halt)];
+	static immutable mizu.Opcode[2] callMissing = [mizu.Opcode(&mizu.ffi.instructions.call, 0, 0, mizu.Registers.zero), mizu.Opcode(&mizu.halt)];
+	static immutable mizu.Opcode[2] tooManyPaths = [mizu.Opcode(&mizu.ffi.instructions.loadFirstFound, mizu.Registers.t(0)).setImmediate(mizu.argumentCount + 1), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, empty[]);
+	assert(trapOf(empty[], environment) == mizu.TrapCode.ffiError, "createInterface on an empty type stack traps");
+	mizu.setupEnvironment(environment, freeMissing[]);
+	assert(trapOf(freeMissing[], environment) == mizu.TrapCode.invalidHandle, "freeInterface on a null handle traps");
+	mizu.setupEnvironment(environment, callMissing[]);
+	assert(trapOf(callMissing[], environment) == mizu.TrapCode.invalidHandle, "call through a null interface traps");
+	mizu.setupEnvironment(environment, tooManyPaths[]);
+	assert(trapOf(tooManyPaths[], environment) == mizu.TrapCode.ffiError, "loadFirstFound with more paths than argument registers traps");
+}
+
+static if (hasFFIBackend)
+@system unittest {
+	// A call whose interface describes more arguments than there are argument registers traps before using the callee.
+	static import mizu.ffi.instructions;
+
+	enum size_t tooMany = mizu.argumentCount + 1;
+	mizu.Opcode[tooMany + 5] program;
+	program[0] = mizu.Opcode(&mizu.ffi.instructions.clearTypeStack);
+	program[1] = mizu.Opcode(&mizu.ffi.instructions.pushTypeU64);
+	foreach (i; 0 .. tooMany)
+		program[2 + i] = mizu.Opcode(&mizu.ffi.instructions.pushTypeU64);
+	program[2 + tooMany] = mizu.Opcode(&mizu.ffi.instructions.createInterface, 201);
+	program[3 + tooMany] = mizu.Opcode(&mizu.ffi.instructions.call, 0, 0, 201);
+	program[4 + tooMany] = mizu.Opcode(&mizu.halt);
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(trapOf(program[], environment) == mizu.TrapCode.ffiError, "a call wider than the argument registers traps");
+	// libffi builds the wide interface and traps at the call; trampolines have none that wide, so `createInterface` traps instead.
+	if (environment.memory[201] != 0) {
+		static immutable mizu.Opcode[2] release = [mizu.Opcode(&mizu.ffi.instructions.freeInterface, 0, 201), mizu.Opcode(&mizu.halt)];
+		mizu.setupEnvironment(environment, release[]);
+		assert(trapOf(release[], environment) == mizu.TrapCode.none, "the wide interface frees cleanly");
+	}
+}
+
+static if (!mizu.config.noLibFFI)
+@system unittest {
+	// Both allocations behind a libffi interface, the type stack's and the interface's own, trap when refused, leaving nothing behind.
+	static import mizu.ffi.instructions;
+
+	static immutable mizu.Opcode[5] program = [
+		mizu.Opcode(&mizu.ffi.instructions.clearTypeStack),
+		mizu.Opcode(&mizu.ffi.instructions.pushTypeU64),
+		mizu.Opcode(&mizu.ffi.instructions.createInterface, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.ffi.instructions.freeInterface, 0, mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	// A first full run hands the type stack's buffer to an interface, so the stack starts the loop empty and must allocate.
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	assert(trapOf(program[], environment) == mizu.TrapCode.none, "an unlimited budget builds and frees the interface");
+
+	size_t refusals = 0;
+	bool built = false;
+	foreach (budget; 0 .. 8) {
+		mizu.setupEnvironment(environment, program[]);
+		immutable trap = trapOf(program[], environment, budget);
+		if (trap == mizu.TrapCode.none) {
+			built = true;
+			break;
+		}
+		assert(trap == mizu.TrapCode.allocationFailed, "a refused interface allocation traps");
+		++refusals;
+	}
+	assert(refusals == 2, "both the type stack and the interface allocate");
+	assert(built, "the interface builds once both allocations are allowed");
 }
 
 static if (mizu.noHardwareThreads)

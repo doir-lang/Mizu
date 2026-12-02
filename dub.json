@@ -20,6 +20,10 @@
 	"dflags-ldc": ["-betterC", "-checkaction=C"],
 	"dflags-dmd": ["-betterC", "-checkaction=C"],
 
+	"libs-posix": ["ffi"],
+	"libs-windows": ["ffi"],
+	"lflags-windows": ["/LIBPATH:$PACKAGE_DIR/.vcpkg/lib"],
+
 	"buildTypes": {
 		"debug": { "buildOptions": ["debugMode", "debugInfo", "optimize"] },
 		"unittest": { "buildOptions": ["unittests", "debugMode", "debugInfo", "optimize"] }
