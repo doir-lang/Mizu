@@ -1,0 +1,6 @@
+/// `import mizu;` pulls in the VM core, every built-in instruction, the verifier, lookup tables, and serializers.
+module mizu;
+
+public import mizu.config;
+public import mizu.instructions;
+public import mizu.opcode;

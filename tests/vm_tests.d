@@ -1,0 +1,558 @@
+/**
+* End-to-end tests: real Mizu programs, run by the real VM, checked against the values they are supposed to produce.
+*
+* These are the D ports of `tests/fib.cpp` and `tests/bubble.cpp`, plus coverage of the pieces those two do not reach.
+*/
+module vm_tests;
+
+static import bc.thread;
+
+static import fp.io.library;
+static import fp.testing;
+
+static import mizu;
+static import mizu.config;
+import mizu.opcode : setBranchImmediate, setHostPointerLowerImmediate, setHostPointerUpperImmediate, setImmediate, setImmediateF32, setImmediateSigned, setLowerImmediateF64, setUpperImmediateF64;
+
+@nogc nothrow:
+
+// Runs `program` to completion in a fresh environment, which it leaves holding the final registers and stack.
+private void run(const(mizu.Opcode)[] program, ref mizu.RegistersAndStack environment) @trusted {
+	mizu.setupEnvironment(environment, program);
+	assert(mizu.startFromEnvironment(program, environment) is null, "the program halts without trapping");
+}
+
+@system unittest {
+	// Arithmetic and immediates: t0 = 40, t1 = 2, t2 = t0 + t1, t3 = t0 / t1.
+	static immutable mizu.Opcode[6] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(40),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(2),
+		mizu.Opcode(&mizu.add, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.divide, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.remainder, mizu.Registers.t(4), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(0)] == 40, "loadImmediate wrote t0");
+	assert(environment.memory[mizu.Registers.t(2)] == 42, "add sums t0 and t1");
+	assert(environment.memory[mizu.Registers.t(3)] == 20, "divide gives the quotient");
+	assert(environment.memory[mizu.Registers.t(4)] == 0, "remainder gives zero for an exact division");
+	assert(environment.memory[0] == 0, "x0 stays zero");
+}
+
+@system unittest {
+	// A 32 bit immediate really does survive both halves, and the upper immediate lands in the top 32 bits.
+	static immutable mizu.Opcode[3] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0xDEADBEEF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(0)).setImmediate(0xCAFEBABE),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(0)] == 0xCAFEBABE_DEADBEEF, "the lower and upper immediates fill both halves of t0");
+}
+
+@system unittest {
+	// The stack: push, store, load back, pop.
+	static immutable mizu.Opcode[7] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0x1234),
+		mizu.Opcode(&mizu.stackPushImmediate).setImmediate(8),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(0),
+		mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackPopImmediate).setImmediate(8),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(2)] == 0x1234, "the value stored on the stack loads back");
+}
+
+static if (fp.testing.catchesAborts)
+@system unittest {
+	// With nothing pushed, a store at the stack pointer would write past the end of memory, so it aborts.
+	static immutable mizu.Opcode[2] overflow = [
+		mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(0), mizu.Registers.zero),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack empty;
+	assert(fp.testing.aborts({ run(overflow[], empty); }), "a store past the end of an empty stack aborts");
+}
+
+static if (fp.testing.catchesAborts)
+@system unittest {
+	// A register index past `registerCount` would reach the stack, which shares the registers' memory, so it aborts.
+	static immutable mizu.Opcode[2] stray = [
+		mizu.Opcode(&mizu.add, cast(mizu.Register) mizu.registerCount, mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack strayed;
+	assert(fp.testing.aborts({ run(stray[], strayed); }), "a register index past registerCount aborts");
+}
+
+@system unittest {
+	// A counted loop, exercising comparison + backward branch: t0 = 0; do { t0 += 1 } while (t0 < 10)
+	static immutable mizu.Opcode[6] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(1),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(10),
+		mizu.Opcode(&mizu.add, mizu.Registers.t(0), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.setIfLess, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.branchRelativeImmediate, 0, mizu.Registers.t(3)).setBranchImmediate(-2),
+	];
+	// The branch falls through to one-past-the-end, so give the program a halt.
+	static immutable mizu.Opcode[7] full = program ~ [mizu.Opcode(&mizu.halt)];
+
+	mizu.RegistersAndStack environment;
+	run(full[], environment);
+	assert(environment.memory[mizu.Registers.t(0)] == 10, "the loop counted up to ten");
+}
+
+@system unittest {
+	// label / findLabel / jumpTo: a function call and return.
+	static immutable mizu.Opcode[9] program = [
+		mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("dbl")),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setImmediate(21),
+		mizu.Opcode(&mizu.jumpTo, mizu.Registers.ra, 200),
+		mizu.Opcode(&mizu.halt),
+
+		// dbl: a0 = a0 + a0; return
+		mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("dbl")),
+		mizu.Opcode(&mizu.add, mizu.Registers.a(0), mizu.Registers.a(0), mizu.Registers.a(0)),
+		mizu.Opcode(&mizu.jumpTo, 0, mizu.Registers.ra),
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.a(0)] == 42, "the called function doubled a0");
+}
+
+// The D port of `tests/fib.cpp`: recursive fib(n) through Mizu's own stack.
+private immutable mizu.Opcode[30] fibProgram = [
+	mizu.Opcode(&mizu.findLabel, 200).setImmediate(mizu.labelToImmediate("fib")),
+	// a0 = fib(a0)
+	mizu.Opcode(&mizu.jumpTo, mizu.Registers.ra, 200),
+	mizu.Opcode(&mizu.halt),
+
+	// Recursive Fibonacci
+	mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("fib")),
+	// if (a0 >= 3) skip "return 1"
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(3),
+	mizu.Opcode(&mizu.setIfGreaterEqual, mizu.Registers.t(0), mizu.Registers.a(0), mizu.Registers.t(0)),
+	mizu.Opcode(&mizu.branchRelativeImmediate, 0, mizu.Registers.t(0)).setBranchImmediate(3),
+	// return 1
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.a(0)).setImmediate(1),
+	mizu.Opcode(&mizu.jumpTo, 0, mizu.Registers.ra),
+	// save ra, a2, a3
+	mizu.Opcode(&mizu.stackPushImmediate, 0).setImmediate(24),
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(16),
+	mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.ra, mizu.Registers.t(0)),
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+	mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.a(2), mizu.Registers.t(0)),
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0),
+	mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.a(3), mizu.Registers.t(0)),
+	// a2 = a0 - 1
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(1),
+	mizu.Opcode(&mizu.subtract, mizu.Registers.a(2), mizu.Registers.a(0), mizu.Registers.t(0)),
+	// a3 = a0 - 2
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(2),
+	mizu.Opcode(&mizu.subtract, mizu.Registers.a(3), mizu.Registers.a(0), mizu.Registers.t(0)),
+	// a2 = fib(a2)
+	mizu.Opcode(&mizu.add, mizu.Registers.a(0), mizu.Registers.a(2), 0),
+	mizu.Opcode(&mizu.jumpTo, mizu.Registers.ra, 200),
+	mizu.Opcode(&mizu.add, mizu.Registers.a(2), mizu.Registers.a(0), 0),
+	// a0 = fib(a3)
+	mizu.Opcode(&mizu.add, mizu.Registers.a(0), mizu.Registers.a(3), 0),
+	mizu.Opcode(&mizu.jumpTo, mizu.Registers.ra, 200),
+	// a0 = a2 + a0
+	mizu.Opcode(&mizu.add, mizu.Registers.a(0), mizu.Registers.a(2), mizu.Registers.a(0)),
+	// restore ra, a2, a3
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(16),
+	mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.ra, mizu.Registers.t(0)),
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(8),
+	mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.a(2), mizu.Registers.t(0)),
+];
+
+// The rest of `fibProgram`, split off because a 34-entry literal reads more easily in two halves.
+private immutable mizu.Opcode[4] fibProgramTail = [
+	mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0),
+	mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.a(3), mizu.Registers.t(0)),
+	mizu.Opcode(&mizu.stackPopImmediate).setImmediate(24),
+	mizu.Opcode(&mizu.jumpTo, 0, mizu.Registers.ra), // return
+];
+
+@system unittest {
+	static immutable mizu.Opcode[34] program = fibProgram ~ fibProgramTail;
+
+	// fib(1) = fib(2) = 1, then the usual sequence.
+	static immutable ulong[11] expected = [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55];
+
+	foreach (index; 1 .. expected.length) {
+		mizu.RegistersAndStack environment;
+		mizu.setupEnvironment(environment, program[]);
+		environment.memory[mizu.Registers.a(0)] = index;
+		assert(mizu.startFromEnvironment(program[], environment) is null, "fib halts without trapping");
+		assert(environment.memory[mizu.Registers.a(0)] == expected[index], "fib(n) matches the sequence");
+	}
+}
+
+@system unittest {
+	// A deep recursion, to prove the tail-call dispatch really does reuse one stack frame: fib(27) is ~600k instruction dispatches.
+	static immutable mizu.Opcode[34] program = fibProgram ~ fibProgramTail;
+
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.a(0)] = 27;
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the deep recursion halts without trapping");
+	assert(environment.memory[mizu.Registers.a(0)] == 196_418, "fib(27) is 196418");
+}
+
+@system unittest {
+	// Bitwise, shift and signed comparisons; `loadImmediate` zero extends, so negative values add an all-ones upper half.
+	static immutable mizu.Opcode[16] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0b1100),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(0b1010),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(2),
+		// t3 = -16
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(0xFFFFFFF0),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(3)).setImmediate(0xFFFFFFFF),
+
+		mizu.Opcode(&mizu.bitwiseAnd, mizu.Registers.t(4), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.bitwiseOr, mizu.Registers.t(5), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.bitwiseXor, mizu.Registers.t(6), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.shiftLeft, mizu.Registers.t(7), mizu.Registers.t(0), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.shiftRightLogical, mizu.Registers.t(8), mizu.Registers.t(0), mizu.Registers.t(2)),
+		// Arithmetic shift keeps the sign; logical shift would not.
+		mizu.Opcode(&mizu.shiftRightArithmetic, mizu.Registers.t(9), mizu.Registers.t(3), mizu.Registers.t(2)),
+		mizu.Opcode(&mizu.shiftRightLogical, mizu.Registers.t(10), mizu.Registers.t(3), mizu.Registers.t(2)),
+
+		mizu.Opcode(&mizu.setIfNotEqual, mizu.Registers.t(11), mizu.Registers.t(0), mizu.Registers.t(1)),
+		// Unsigned, -16 is huge; signed, it is less than 12.
+		mizu.Opcode(&mizu.setIfLessSigned, mizu.Registers.t(12), mizu.Registers.t(3), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.setIfGreaterEqualSigned, mizu.Registers.t(13), mizu.Registers.t(0), mizu.Registers.t(3)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(4)] == 0b1000, "bitwiseAnd of 0b1100 and 0b1010");
+	assert(environment.memory[mizu.Registers.t(5)] == 0b1110, "bitwiseOr of 0b1100 and 0b1010");
+	assert(environment.memory[mizu.Registers.t(6)] == 0b0110, "bitwiseXor of 0b1100 and 0b1010");
+	assert(environment.memory[mizu.Registers.t(7)] == 0b110000, "shiftLeft of 0b1100 by 2");
+	assert(environment.memory[mizu.Registers.t(8)] == 0b11, "shiftRightLogical of 0b1100 by 2");
+	assert(*cast(long*)&environment.memory[mizu.Registers.t(9)] == -4, "shiftRightArithmetic keeps the sign");
+	assert(environment.memory[mizu.Registers.t(10)] == 0x3FFFFFFF_FFFFFFFC, "shiftRightLogical fills with zeros");
+	assert(environment.memory[mizu.Registers.t(11)] == 1, "setIfNotEqual on 0b1100 and 0b1010");
+	assert(environment.memory[mizu.Registers.t(12)] == 1, "setIfLessSigned sees -16 below 12");
+	assert(environment.memory[mizu.Registers.t(13)] == 1, "setIfGreaterEqualSigned sees 12 above -16");
+	// The unsigned comparison of the same pair goes the other way.
+	assert(environment.memory[mizu.Registers.t(3)] > environment.memory[mizu.Registers.t(0)], "unsigned, -16 is above 12");
+}
+
+@system unittest {
+	// The width conversions; the narrow ones overwrite only the bottom of their destination, so each starts all ones to show what survives.
+	static immutable mizu.Opcode[15] program = [
+		// t0 = 0xCAFEBABE_DEADBEEF
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0xDEADBEEF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(0)).setImmediate(0xCAFEBABE),
+		// t1..t4 = all ones
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(1)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(2)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(3)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(4)).setImmediate(0xFFFFFFFF),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(4)).setImmediate(0xFFFFFFFF),
+
+		mizu.Opcode(&mizu.convertToU64, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.convertToU32, mizu.Registers.t(2), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.convertToU16, mizu.Registers.t(3), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.convertToU8, mizu.Registers.t(4), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(1)] == 0xCAFEBABE_DEADBEEF, "convertToU64 copies every bit");
+	assert(environment.memory[mizu.Registers.t(2)] == 0xFFFFFFFF_DEADBEEF, "convertToU32 keeps the destination's upper half");
+	assert(environment.memory[mizu.Registers.t(3)] == 0xFFFFFFFF_FFFFBEEF, "convertToU16 keeps the destination's upper six bytes");
+	assert(environment.memory[mizu.Registers.t(4)] == 0xFFFFFFFF_FFFFFFEF, "convertToU8 keeps the destination's upper seven bytes");
+}
+
+@system unittest {
+	// The 32, 16 and 8 bit stack moves: each store writes the bottom of `t0` and each load reads it straight back.
+	static immutable mizu.Opcode[12] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0x12345678),
+		mizu.Opcode(&mizu.stackPushImmediate).setImmediate(8),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(9)).setImmediate(0), // the offset
+
+		mizu.Opcode(&mizu.stackStoreU32, mizu.Registers.t(1), mizu.Registers.t(0), mizu.Registers.t(9)),
+		mizu.Opcode(&mizu.stackLoadU32, mizu.Registers.t(2), mizu.Registers.t(9)),
+		mizu.Opcode(&mizu.stackStoreU16, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(9)),
+		mizu.Opcode(&mizu.stackLoadU16, mizu.Registers.t(4), mizu.Registers.t(9)),
+		mizu.Opcode(&mizu.stackStoreU8, mizu.Registers.t(5), mizu.Registers.t(0), mizu.Registers.t(9)),
+		mizu.Opcode(&mizu.stackLoadU8, mizu.Registers.t(6), mizu.Registers.t(9)),
+
+		mizu.Opcode(&mizu.stackPopImmediate).setImmediate(8),
+		mizu.Opcode(&mizu.halt),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(1)] == 0x12345678, "stackStoreU32 returns its value");
+	assert(environment.memory[mizu.Registers.t(2)] == 0x12345678, "stackLoadU32 reads it back");
+	assert(environment.memory[mizu.Registers.t(3)] == 0x5678, "stackStoreU16 returns its value");
+	assert(environment.memory[mizu.Registers.t(4)] == 0x5678, "stackLoadU16 reads it back");
+	assert(environment.memory[mizu.Registers.t(5)] == 0x78, "stackStoreU8 returns its value");
+	assert(environment.memory[mizu.Registers.t(6)] == 0x78, "stackLoadU8 reads it back");
+}
+
+@system unittest {
+	// The three unconditional/conditional relative jumps.
+	// `t0` stays zero because every instruction that would change it is jumped over.
+	static immutable mizu.Opcode[19] program = [
+		/*  0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0),
+		/*  1 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(3),
+		/*  2 */ mizu.Opcode(&mizu.jumpRelative, mizu.Registers.t(2), mizu.Registers.t(1)), // -> 5
+		/*  3 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(111),
+		/*  4 */ mizu.Opcode(&mizu.halt),
+		/*  5 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(1),
+		/*  6 */ mizu.Opcode(&mizu.jumpRelativeImmediate, mizu.Registers.t(4)).setImmediateSigned(3), // -> 9
+		/*  7 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(222),
+		/*  8 */ mizu.Opcode(&mizu.halt),
+		/*  9 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(5)).setImmediate(1), // condition: true
+		/* 10 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(6)).setImmediate(3), // distance
+		/* 11 */ mizu.Opcode(&mizu.branchRelative, mizu.Registers.t(7), mizu.Registers.t(5), mizu.Registers.t(6)), // -> 14
+		/* 12 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(333),
+		/* 13 */ mizu.Opcode(&mizu.halt),
+		/* 14 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(8)).setImmediate(1),
+		// A false condition falls through instead of branching.
+		/* 15 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(9)).setImmediate(0),
+		/* 16 */ mizu.Opcode(&mizu.branchRelative, mizu.Registers.t(10), mizu.Registers.t(9), mizu.Registers.t(6)),
+		/* 17 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(11)).setImmediate(1),
+		/* 18 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(0)] == 0, "every skipped store really was skipped");
+	assert(environment.memory[mizu.Registers.t(3)] == 1, "jumpRelativeImmediate landed");
+	assert(environment.memory[mizu.Registers.t(8)] == 1, "the taken branch landed");
+	assert(environment.memory[mizu.Registers.t(11)] == 1, "the untaken branch fell through");
+	// Each jump leaves the address it would otherwise have continued at.
+	assert(environment.memory[mizu.Registers.t(2)] == cast(ulong)&program[3], "jumpRelative leaves the address after it");
+	assert(environment.memory[mizu.Registers.t(4)] == cast(ulong)&program[7], "jumpRelativeImmediate leaves the address after it");
+	assert(environment.memory[mizu.Registers.t(7)] == cast(ulong)&program[12], "the taken branch leaves the address after it");
+	assert(environment.memory[mizu.Registers.t(10)] == cast(ulong)&program[17], "the untaken branch leaves the address after it");
+}
+
+@system unittest {
+	// Register push and pop, plus `offsetOfStackBottom`, whose offset makes `stackLoadU64` read where `pointerToStackBottom` points.
+	static immutable mizu.Opcode[10] program = [
+		/* 0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(24),
+		/* 1 */ mizu.Opcode(&mizu.stackPush, 0, mizu.Registers.t(0)),      // stackPointer = bottom - 24
+		/* 2 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(0xAAAA),
+		/* 3 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(2)).setImmediate(8),
+		/* 4 */ mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(1), mizu.Registers.t(2)), // at bottom - 16
+		/* 5 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(3)).setImmediate(16),
+		/* 6 */ mizu.Opcode(&mizu.offsetOfStackBottom, mizu.Registers.t(4), mizu.Registers.t(3)),
+		/* 7 */ mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.t(5), mizu.Registers.t(4)),
+		/* 8 */ mizu.Opcode(&mizu.stackPop, 0, mizu.Registers.t(0)),
+		/* 9 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(4)] == 8, "offsetOfStackBottom converts a bottom offset to a stack pointer offset");
+	assert(environment.memory[mizu.Registers.t(5)] == 0xAAAA, "the stored value loads back through that offset");
+}
+
+@system unittest {
+	// `findLabel` searches forward first and only then backward, so a label that is behind the search is found by the second pass.
+	static immutable mizu.Opcode[4] program = [
+		/* 0 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(1),
+		/* 1 */ mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("bak")),
+		/* 2 */ mizu.Opcode(&mizu.findLabel, mizu.Registers.t(1)).setImmediate(mizu.labelToImmediate("bak")),
+		/* 3 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(1)] == cast(ulong)&program[1], "findLabel found the label behind it");
+}
+
+@system unittest {
+	// A label that is nowhere leaves the register at zero.
+	static immutable mizu.Opcode[2] missing = [
+		mizu.Opcode(&mizu.findLabel, mizu.Registers.t(1)).setImmediate(mizu.labelToImmediate("nope")),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack none;
+	run(missing[], none);
+	assert(none.memory[mizu.Registers.t(1)] == 0, "a missing label leaves zero");
+}
+
+@system unittest {
+	// The backward search must examine the program's first instruction, where a loop's top label naturally sits, not stop before it.
+	static immutable mizu.Opcode[4] program = [
+		/* 0 */ mizu.Opcode(&mizu.label).setImmediate(mizu.labelToImmediate("top")),
+		/* 1 */ mizu.Opcode(&mizu.findLabel, mizu.Registers.t(0)).setImmediate(mizu.labelToImmediate("top")),
+		/* 2 */ mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(7),
+		/* 3 */ mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(0)] == cast(ulong)&program[0], "findLabel examines the program's first instruction");
+	assert(environment.memory[mizu.Registers.t(1)] == 7, "the program continued after findLabel");
+}
+
+@system unittest {
+	// The debug instructions print to stdout and report how many characters they wrote, so a non-zero result means the register really was printed.
+	static immutable mizu.Opcode[4] program = [
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(42),
+		mizu.Opcode(&mizu.debugPrint, mizu.Registers.t(1), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.debugPrintBinary, mizu.Registers.t(2), mizu.Registers.t(0)),
+		mizu.Opcode(&mizu.halt),
+	];
+
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+
+	assert(environment.memory[mizu.Registers.t(1)] > 0, "debugPrint wrote some characters");
+	assert(environment.memory[mizu.Registers.t(2)] > 0, "debugPrintBinary wrote some characters");
+}
+
+static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
+@system unittest {
+	// An execution context that cannot be stored traps (aborts when errorHandler is null).
+	static immutable mizu.Opcode[1] program = [mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	auto previous = fp.testing.limitAllocations(0);
+	immutable aborted = fp.testing.aborts({ cast(void) mizu.startFromEnvironment(program[], environment); });
+	fp.testing.restoreAllocator(previous);
+	assert(aborted, "an execution context that cannot be stored aborts");
+}
+
+@system unittest {
+	// Signed division/remainder and shift masking (>= 64 wraps modulo 64).
+	static immutable mizu.Opcode[6] program = [
+		mizu.Opcode(&mizu.divideSigned, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.remainderSigned, mizu.Registers.t(3), mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.shiftLeft, mizu.Registers.t(4), mizu.Registers.t(5), mizu.Registers.t(6)),
+		mizu.Opcode(&mizu.shiftRightLogical, mizu.Registers.t(7), mizu.Registers.t(5), mizu.Registers.t(6)),
+		mizu.Opcode(&mizu.shiftRightArithmetic, mizu.Registers.t(8), mizu.Registers.t(0), mizu.Registers.t(6)),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = cast(ulong) -85L;
+	environment.memory[mizu.Registers.t(1)] = 2;
+	environment.memory[mizu.Registers.t(5)] = 20;
+	environment.memory[mizu.Registers.t(6)] = 65; // 65 & 63 == 1
+	assert(mizu.startFromEnvironment(program[], environment) is null, "signed div/rem and masked shift program should halt");
+	assert(cast(long) environment.memory[mizu.Registers.t(2)] == -42, "divideSigned(-85, 2) should be -42");
+	assert(cast(long) environment.memory[mizu.Registers.t(3)] == -1, "remainderSigned(-85, 2) should be -1");
+	assert(environment.memory[mizu.Registers.t(4)] == 40, "shiftLeft(20, 65) should mask to shift by 1");
+	assert(environment.memory[mizu.Registers.t(7)] == 10, "shiftRightLogical(20, 65) should mask to shift by 1");
+	assert(cast(long) environment.memory[mizu.Registers.t(8)] == -43, "shiftRightArithmetic(-85, 65) should mask to shift by 1");
+}
+
+@system unittest {
+	// Unaligned stack and pointer loads/stores at odd byte offsets.
+	static immutable mizu.Opcode[12] program = [
+		mizu.Opcode(&mizu.stackPushImmediate).setImmediate(17),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(0)).setImmediate(0x1234_5678),
+		mizu.Opcode(&mizu.loadUpperImmediate, mizu.Registers.t(0)).setImmediate(0x9ABC_DEF0),
+		mizu.Opcode(&mizu.loadImmediate, mizu.Registers.t(1)).setImmediate(1), // odd byte offset
+		mizu.Opcode(&mizu.stackStoreU64, 0, mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackLoadU64, mizu.Registers.t(2), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackStoreU32, 0, mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackLoadU32, mizu.Registers.t(3), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackStoreU16, 0, mizu.Registers.t(0), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackLoadU16, mizu.Registers.t(4), mizu.Registers.t(1)),
+		mizu.Opcode(&mizu.stackPopImmediate).setImmediate(17),
+		mizu.Opcode(&mizu.halt),
+	];
+	mizu.RegistersAndStack environment;
+	run(program[], environment);
+	assert(environment.memory[mizu.Registers.t(2)] == 0x9ABC_DEF0_1234_5678, "unaligned stack U64 round-trip should match");
+	assert(environment.memory[mizu.Registers.t(3)] == 0x1234_5678, "unaligned stack U32 round-trip should match");
+	assert(environment.memory[mizu.Registers.t(4)] == 0x5678, "unaligned stack U16 round-trip should match");
+}
+
+// The code of the last trap `recordLastTrap` caught.
+private __gshared mizu.TrapCode lastTrapCode;
+
+// An `errorHandler` keeping each trap's code, so trap paths run in this process instead of aborting it.
+private void recordLastTrap(ref mizu.RegistersAndStack environment, mizu.Trap trap) @nogc nothrow {
+	lastTrapCode = trap.code;
+}
+
+// Allocations `startFromEnvironment` makes before the first instruction: the coroutine scheduler stores the main context.
+private enum size_t startAllocations = mizu.noHardwareThreads ? 1 : 0;
+
+// Runs `program` in the set-up `environment` with `recordLastTrap` installed and `budget` allocations allowed after starting, returning the trap it raised or `TrapCode.none`.
+private mizu.TrapCode trapOf(const(mizu.Opcode)[] program, ref mizu.RegistersAndStack environment, size_t budget = size_t.max / 2) @trusted {
+	environment.errorHandler = &recordLastTrap;
+	lastTrapCode = mizu.TrapCode.none;
+	auto previous = fp.testing.limitAllocations(startAllocations + budget);
+	const result = mizu.startFromEnvironment(program, environment);
+	fp.testing.restoreAllocator(previous);
+	assert(result is null, "a program unwinds to null whether or not it trapped");
+	return lastTrapCode;
+}
+
+@system unittest {
+	// The register forms of push and pop trap past either end of the stack.
+	static immutable mizu.Opcode[2] push = [mizu.Opcode(&mizu.stackPush, 0, mizu.Registers.t(0)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, push[]);
+	environment.memory[mizu.Registers.t(0)] = mizu.stackSizeBytes + 8;
+	assert(trapOf(push[], environment) == mizu.TrapCode.stackOverflow, "stackPush past stackBoundary traps");
+
+	static immutable mizu.Opcode[2] pop = [mizu.Opcode(&mizu.stackPop, 0, mizu.Registers.t(0)), mizu.Opcode(&mizu.halt)];
+	mizu.setupEnvironment(environment, pop[]);
+	environment.memory[mizu.Registers.t(0)] = 8;
+	assert(trapOf(pop[], environment) == mizu.TrapCode.stackUnderflow, "stackPop past stackBottom traps");
+}
+
+@system unittest {
+	// A signed remainder by zero traps like the unsigned one.
+	static immutable mizu.Opcode[2] program = [mizu.Opcode(&mizu.remainderSigned, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = 10;
+	assert(trapOf(program[], environment) == mizu.TrapCode.divisionByZero, "remainderSigned by zero traps");
+}
+
+static if (mizu.noHardwareThreads)
+@system unittest {
+	// A context the scheduler cannot store traps under an errorHandler instead of aborting.
+	static immutable mizu.Opcode[1] program = [mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.errorHandler = &recordLastTrap;
+	lastTrapCode = mizu.TrapCode.none;
+	auto previous = fp.testing.limitAllocations(0);
+	const result = mizu.startFromEnvironment(program[], environment);
+	fp.testing.restoreAllocator(previous);
+	assert(result is null, "the refused start returns null");
+	assert(lastTrapCode == mizu.TrapCode.allocationFailed, "the refused start reports allocationFailed");
+}

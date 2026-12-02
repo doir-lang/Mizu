@@ -1,0 +1,8 @@
+/**
+* Pulls in every built-in instruction module with one import.
+*
+* The FFI instructions are deliberately $(I not) here: they are an optional extra with a libffi dependency, so `import mizu.ffi;` separately.
+*/
+module mizu.instructions;
+
+public import mizu.instructions.core;

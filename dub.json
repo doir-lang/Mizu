@@ -1,0 +1,59 @@
+{
+	"name": "mizu",
+	"description": "A lightweight, easily extensible interpreter loosely modeled after RISC-V assembly, for -betterC D",
+	"license": "MIT",
+	"targetType": "staticLibrary",
+	"sourcePaths": ["source"],
+	"importPaths": ["source"],
+
+	"dependencies": {
+		"bc-threads": {
+			"repository": "git+https://github.com/doir-lang/bc-threads.git",
+			"version": "f65257e398e770d08f02268e18ef3654cef5bc88"
+		},
+		"libfp": {
+			"repository": "git+https://github.com/doir-lang/libfp.git",
+			"version": "4342d2b71a78cb459a7072aa15c3aa64a138a0f1"
+		}
+	},
+
+	"dflags-ldc": ["-betterC", "-checkaction=C"],
+	"dflags-dmd": ["-betterC", "-checkaction=C"],
+
+	"buildTypes": {
+		"debug": { "buildOptions": ["debugMode", "debugInfo", "optimize"] },
+		"unittest": { "buildOptions": ["unittests", "debugMode", "debugInfo", "optimize"] }
+	},
+
+	"configurations": [
+		{
+			"name": "library",
+			"targetType": "staticLibrary"
+		},
+		{
+			"name": "unittest",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "mizu-tests",
+			"mainSourceFile": "tests/runner.d",
+			"sourcePaths": ["source", "tests"],
+			"importPaths": ["source", "tests"],
+			"lflags-linux": ["--export-dynamic"],
+			"lflags-freebsd": ["--export-dynamic"],
+			"lflags-osx": ["-export_dynamic"]
+		},
+		{
+			"name": "unittest-coroutine",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "mizu-tests-coroutine",
+			"mainSourceFile": "tests/runner.d",
+			"sourcePaths": ["source", "tests"],
+			"importPaths": ["source", "tests"],
+			"lflags-linux": ["--export-dynamic"],
+			"lflags-freebsd": ["--export-dynamic"],
+			"lflags-osx": ["-export_dynamic"],
+			"versions": ["MizuNoHardwareThreads"]
+		}
+	]
+}
