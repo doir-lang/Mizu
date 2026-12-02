@@ -638,6 +638,66 @@ static if (fp.testing.catchesAborts && mizu.noHardwareThreads)
 	assert(aborted, "an execution context that cannot be stored aborts");
 }
 
+// Runs the single checked instruction `instruction` on `left` and `right`, returning its `out_`.
+private ulong checked(mizu.Instruction instruction, ulong left, ulong right = 0) @trusted {
+	mizu.Opcode[2] program = [mizu.Opcode(instruction, mizu.Registers.t(2), mizu.Registers.t(0), mizu.Registers.t(1)), mizu.Opcode(&mizu.halt)];
+	mizu.RegistersAndStack environment;
+	mizu.setupEnvironment(environment, program[]);
+	environment.memory[mizu.Registers.t(0)] = left;
+	environment.memory[mizu.Registers.t(1)] = right;
+	assert(mizu.startFromEnvironment(program[], environment) is null, "the instruction halts without trapping");
+	return environment.memory[mizu.Registers.t(2)];
+}
+
+@system unittest {
+	// Each checked instruction at the boundaries either side of overflow.
+	assert(checked(&mizu.addWouldOverflow, ulong.max, 1) == 1, "addWouldOverflow(ulong.max, 1) overflows");
+	assert(checked(&mizu.addWouldOverflow, ulong.max - 1, 1) == 0, "addWouldOverflow(ulong.max - 1, 1) fits");
+	assert(checked(&mizu.addWouldOverflow, ulong.max, 0) == 0, "addWouldOverflow(ulong.max, 0) fits");
+
+	assert(checked(&mizu.addWouldOverflowSigned, long.max, 1) == 1, "addWouldOverflowSigned(long.max, 1) overflows");
+	assert(checked(&mizu.addWouldOverflowSigned, long.min, -1L) == 1, "addWouldOverflowSigned(long.min, -1L) overflows");
+	assert(checked(&mizu.addWouldOverflowSigned, -1L, 1) == 0, "addWouldOverflowSigned(-1L, 1) fits");
+	assert(checked(&mizu.addWouldOverflowSigned, long.max, long.min) == 0, "addWouldOverflowSigned(long.max, long.min) fits");
+
+	assert(checked(&mizu.subtractWouldOverflow, 0, 1) == 1, "subtractWouldOverflow(0, 1) overflows");
+	assert(checked(&mizu.subtractWouldOverflow, 1, 1) == 0, "subtractWouldOverflow(1, 1) fits");
+
+	assert(checked(&mizu.subtractWouldOverflowSigned, long.min, 1) == 1, "subtractWouldOverflowSigned(long.min, 1) overflows");
+	assert(checked(&mizu.subtractWouldOverflowSigned, long.max, -1L) == 1, "subtractWouldOverflowSigned(long.max, -1L) overflows");
+	assert(checked(&mizu.subtractWouldOverflowSigned, 0, long.min) == 1, "subtractWouldOverflowSigned(0, long.min) overflows");
+	assert(checked(&mizu.subtractWouldOverflowSigned, -1L, long.min) == 0, "subtractWouldOverflowSigned(-1L, long.min) fits");
+
+	assert(checked(&mizu.multiplyWouldOverflow, 1UL << 32, 1UL << 32) == 1, "multiplyWouldOverflow(1UL << 32, 1UL << 32) overflows");
+	assert(checked(&mizu.multiplyWouldOverflow, uint.max, uint.max) == 0, "multiplyWouldOverflow(uint.max, uint.max) fits");
+	assert(checked(&mizu.multiplyWouldOverflow, 0, ulong.max) == 0, "multiplyWouldOverflow(0, ulong.max) fits");
+
+	assert(checked(&mizu.multiplyWouldOverflowSigned, long.min, -1L) == 1, "multiplyWouldOverflowSigned(long.min, -1L) overflows");
+	assert(checked(&mizu.multiplyWouldOverflowSigned, 1L << 32, 1L << 31) == 1, "multiplyWouldOverflowSigned(1L << 32, 1L << 31) overflows");
+	assert(checked(&mizu.multiplyWouldOverflowSigned, 1L << 32, -(1L << 31)) == 0, "multiplyWouldOverflowSigned(1L << 32, -(1L << 31)) fits, landing exactly on long.min");
+	assert(checked(&mizu.multiplyWouldOverflowSigned, -1L, -1L) == 0, "multiplyWouldOverflowSigned(-1L, -1L) fits");
+
+	assert(checked(&mizu.shiftLeftWouldOverflow, 1, 63) == 0, "shiftLeftWouldOverflow(1, 63) fits");
+	assert(checked(&mizu.shiftLeftWouldOverflow, 2, 63) == 1, "shiftLeftWouldOverflow(2, 63) overflows");
+	assert(checked(&mizu.shiftLeftWouldOverflow, 1, 64) == 1, "shiftLeftWouldOverflow(1, 64) overflows");
+	assert(checked(&mizu.shiftLeftWouldOverflow, 1, ulong.max) == 1, "shiftLeftWouldOverflow(1, ulong.max) overflows");
+	assert(checked(&mizu.shiftLeftWouldOverflow, 0, 64) == 0, "shiftLeftWouldOverflow(0, 64) fits");
+
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, 1, 62) == 0, "shiftLeftWouldOverflowSigned(1, 62) fits");
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, 1, 63) == 1, "shiftLeftWouldOverflowSigned(1, 63) overflows onto the sign bit");
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, -1L, 63) == 0, "shiftLeftWouldOverflowSigned(-1L, 63) fits, landing exactly on long.min");
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, long.min, 1) == 1, "shiftLeftWouldOverflowSigned(long.min, 1) overflows");
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, -1L, 64) == 1, "shiftLeftWouldOverflowSigned(-1L, 64) overflows");
+	assert(checked(&mizu.shiftLeftWouldOverflowSigned, 0, 100) == 0, "shiftLeftWouldOverflowSigned(0, 100) fits");
+
+	assert(checked(&mizu.convertToU32WouldOverflow, uint.max) == 0, "convertToU32WouldOverflow(uint.max) fits");
+	assert(checked(&mizu.convertToU32WouldOverflow, uint.max + 1UL) == 1, "convertToU32WouldOverflow(uint.max + 1UL) overflows");
+	assert(checked(&mizu.convertToU16WouldOverflow, ushort.max) == 0, "convertToU16WouldOverflow(ushort.max) fits");
+	assert(checked(&mizu.convertToU16WouldOverflow, ushort.max + 1) == 1, "convertToU16WouldOverflow(ushort.max + 1) overflows");
+	assert(checked(&mizu.convertToU8WouldOverflow, ubyte.max) == 0, "convertToU8WouldOverflow(ubyte.max) fits");
+	assert(checked(&mizu.convertToU8WouldOverflow, ubyte.max + 1) == 1, "convertToU8WouldOverflow(ubyte.max + 1) overflows");
+}
+
 @system unittest {
 	// Signed division/remainder and shift masking (>= 64 wraps modulo 64).
 	static immutable mizu.Opcode[6] program = [
