@@ -13,6 +13,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"mizu.lookup",
 	"mizu.verify",
 	"mizu.serialize",
+	"mizu.portable_format",
 	"mizu.ffi.trampoline",
 	"vm_tests",
 );
